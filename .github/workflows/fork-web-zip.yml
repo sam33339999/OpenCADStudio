@@ -1,0 +1,108 @@
+name: Fork web bundle
+run-name: ${{ github.ref_name }} Web zip
+
+# Fork-only: builds the web bundle from the `dev` branch and attaches it to a
+# prerelease as a zip. Tags are `v<upstream version>-dev.<n>`, for example
+# `v2026.48-dev.1`: the upstream version dev is based on, then this fork's own
+# counter. The prerelease is created with the workflow token, so it does not
+# start the upstream release, Pages or wiki workflows.
+
+on:
+  push:
+    tags:
+      - 'v*-dev.*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-web-zip-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Check the tag follows the upstream version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          VERSION=$(sed -n 's/^version = "\([0-9]*\.[0-9]*\).*"/\1/p' Cargo.toml | head -1)
+          test -n "$VERSION"
+          case "$TAG" in
+            "v$VERSION-dev."*) ;;
+            *)
+              echo "::error::Tag $TAG does not match Cargo.toml version $VERSION (expected v$VERSION-dev.<n>)"
+              exit 1
+              ;;
+          esac
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Install trunk
+        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
+        with:
+          tool: trunk
+
+      - name: Read wasm-bindgen version
+        id: wasm-bindgen-version
+        shell: bash
+        run: |
+          VERSION=$(sed -n '/name = "wasm-bindgen"/{n;s/version = "\(.*\)"/\1/p;q;}' Cargo.lock)
+          test -n "$VERSION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Install wasm-bindgen CLI
+        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
+        with:
+          tool: wasm-bindgen@${{ steps.wasm-bindgen-version.outputs.version }}
+
+      - name: Build web bundle
+        run: trunk build --locked --release --public-url /app/ --dist dist/app --html-output index.html web-app.html
+
+      - name: Stamp the service worker cache version
+        run: |
+          test -f dist/app/sw.js
+          hash=$(find dist/app -type f ! -name sw.js -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -c 1-12)
+          sed -i "s/^const CACHE_VERSION = \"[^\"]*\";/const CACHE_VERSION = \"$hash\";/" dist/app/sw.js
+          grep -q "^const CACHE_VERSION = \"$hash\";" dist/app/sw.js
+
+      - name: Record release version and source
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          jq -n --arg version "${TAG#v}" --arg commit "$GITHUB_SHA" \
+            '{version: $version, commit: $commit}' > dist/app/release.json
+
+      - name: Zip the bundle
+        id: zip
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          ASSET="OpenCADStudio-$TAG-web.zip"
+          (cd dist && zip -qr "../$ASSET" app)
+          ls -l "$ASSET"
+          echo "asset=$ASSET" >> "$GITHUB_OUTPUT"
+
+      - name: Attach the zip to a prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          ASSET: ${{ steps.zip.outputs.asset }}
+        run: |
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease \
+              --title "$TAG" --notes "Web bundle built from $GITHUB_SHA. Serve it from /app/."
+          fi
+          gh release upload "$TAG" "$ASSET" --clobber --repo "$GITHUB_REPOSITORY"
