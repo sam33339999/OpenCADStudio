@@ -6,11 +6,17 @@ run-name: ${{ github.ref_name }} Web zip
 # `v2026.48-dev.1`: the upstream version dev is based on, then this fork's own
 # counter. The prerelease is created with the workflow token, so it does not
 # start the upstream release, Pages or wiki workflows.
+#
+# Pushes to `dev` run the same build without releasing. A tag run can only
+# restore caches saved on its own ref or on the default branch (`dev` on this
+# fork), so the `dev` builds are what keep the Rust cache warm for tags.
 
 on:
   push:
+    branches: [dev]
     tags:
       - 'v*-dev.*'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -30,6 +36,7 @@ jobs:
           fetch-depth: 0
 
       - name: Check the tag follows the upstream version
+        if: github.ref_type == 'tag'
         env:
           TAG: ${{ github.ref_name }}
         run: |
@@ -49,6 +56,9 @@ jobs:
           targets: wasm32-unknown-unknown
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          # A cache saved on a tag is unreadable from any other ref.
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
 
       - name: Install trunk
         uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
@@ -79,6 +89,7 @@ jobs:
           grep -q "^const CACHE_VERSION = \"$hash\";" dist/app/sw.js
 
       - name: Record release version and source
+        if: github.ref_type == 'tag'
         env:
           TAG: ${{ github.ref_name }}
         run: |
@@ -86,6 +97,7 @@ jobs:
             '{version: $version, commit: $commit}' > dist/app/release.json
 
       - name: Zip the bundle
+        if: github.ref_type == 'tag'
         id: zip
         env:
           TAG: ${{ github.ref_name }}
@@ -96,6 +108,7 @@ jobs:
           echo "asset=$ASSET" >> "$GITHUB_OUTPUT"
 
       - name: Attach the zip to a prerelease
+        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
