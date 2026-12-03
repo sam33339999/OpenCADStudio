@@ -58,6 +58,12 @@ rayon = "1"
 open = "5"
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier", "win-system-proxy"] }
 
+# Web threads (dev-nightly): only when the wasm build enables `atomics`
+# (scripts/build-web-threads.sh). `web_spin_lock` lets the browser main
+# thread, which may not block in Atomics.wait, wait on the pool by spinning.
+[target.'cfg(all(target_arch = "wasm32", target_feature = "atomics"))'.dependencies]
+rayon = { version = "1", features = ["web_spin_lock"] }
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 ocs_plugin_api = { path = "../ocs_plugin_api" }
 i18n-embed = { version = "0.16", features = ["web-sys-requester"] }

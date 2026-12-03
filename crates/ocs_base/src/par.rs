@@ -1,16 +1,18 @@
 // Parallel-iterator prelude that degrades to sequential iteration on the web.
 //
-// Native builds re-export `rayon::prelude`. wasm32 has no threads, so the same
-// call sites (`.par_iter()`, `.into_par_iter()`, `.flat_map_iter()`) resolve to
-// plain sequential `std` iterators instead — identical results, just single
-// threaded. Bring it in with `use crate::par::prelude::*;`.
+// Native builds re-export `rayon::prelude`. A plain wasm32 build has no
+// threads, so the same call sites (`.par_iter()`, `.into_par_iter()`,
+// `.flat_map_iter()`) resolve to plain sequential `std` iterators instead —
+// identical results, just single threaded. A wasm32 build with the `atomics`
+// target feature (scripts/build-web-threads.sh) has a worker pool and uses
+// rayon like native. Bring it in with `use crate::par::prelude::*;`.
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
 pub mod prelude {
     pub use rayon::prelude::*;
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
 pub mod prelude {
     use std::collections::{HashMap, HashSet};
 
@@ -87,10 +89,10 @@ pub mod prelude {
     impl<I: Iterator> IterParExt for I {}
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
 pub use rayon::join;
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
 pub fn join<A, B>(a: impl FnOnce() -> A, b: impl FnOnce() -> B) -> (A, B) {
     (a(), b())
 }

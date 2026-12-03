@@ -77,6 +77,8 @@ pub use ocs_base::text_match;
 pub use ocs_model::text;
 pub use ocs_ui::ui;
 pub mod videos;
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+pub mod web_threads;
 pub use ocs_base::wildcard;
 pub use ocs_base::xml_depth;
 

@@ -30,6 +30,20 @@ fn main() -> iced::Result {
         // a copyable on-page banner (#414 — an empty canvas otherwise gives
         // reporters nothing to paste).
         sys::web_diag::init();
+        // Threaded build: the rayon pool's workers have to be running before
+        // the first parallel call, or rayon settles on a one-thread pool for
+        // the rest of the session. Start them, then the app.
+        #[cfg(target_feature = "atomics")]
+        {
+            wasm_bindgen_futures::spawn_local(async {
+                OpenCADStudio::web_threads::start_pool().await;
+                if let Err(error) = app::run_web() {
+                    log::error!("web app failed to start: {error}");
+                }
+            });
+            return Ok(());
+        }
+        #[cfg(not(target_feature = "atomics"))]
         return app::run_web();
     }
     #[cfg(not(target_arch = "wasm32"))]
