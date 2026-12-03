@@ -11,7 +11,7 @@ struct State {
     /// The folder chosen with LOGFILEPATH; empty is the default one.
     folder: String,
     /// This session's file, opened by its first line.
-    file: Option<(PathBuf, std::fs::File, std::time::Instant)>,
+    file: Option<(PathBuf, std::fs::File, web_time::Instant)>,
 }
 
 const START: State = State {
@@ -104,8 +104,8 @@ pub fn write_line(text: &str) {
             if std::fs::create_dir_all(&folder).is_err() {
                 return;
             }
-            let stamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            let stamp = web_time::SystemTime::now()
+                .duration_since(web_time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
             let path = folder.join(format!("opencadstudio-{stamp}-{}.log", std::process::id()));
@@ -123,7 +123,7 @@ pub fn write_line(text: &str) {
                 std::env::consts::OS,
                 std::env::consts::ARCH,
             );
-            state.file = Some((path, opened, std::time::Instant::now()));
+            state.file = Some((path, opened, web_time::Instant::now()));
         }
         if let Some((_, out, started)) = state.file.as_mut() {
             let _ = writeln!(out, "[{:>9.2}s] {text}", started.elapsed().as_secs_f32());

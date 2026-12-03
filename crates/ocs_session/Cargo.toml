@@ -15,6 +15,9 @@ test-hooks = []
 workspace = true
 
 [dependencies]
+# `std::time::{Instant, SystemTime}::now` panic on wasm32-unknown-unknown;
+# web-time re-exports std on native and uses the browser clock on wasm.
+web-time = "1"
 serde = { version = "1", features = ["derive"] }
 ocs_model = { path = "../ocs_model" }
 ocs_expr = { path = "../ocs_expr" }

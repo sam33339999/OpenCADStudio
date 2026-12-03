@@ -2,7 +2,8 @@
 //! The SDK's camera matrices have already combined orbit, pan, and zoom, so
 //! they cannot reliably recover these independent physical inputs.
 use glam::{DVec2, DVec3};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 #[derive(Default)]
 pub(super) struct Pan {

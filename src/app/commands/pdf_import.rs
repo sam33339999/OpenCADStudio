@@ -635,7 +635,7 @@ fn import_prefix() -> String {
 fn image_file_id(path: &str, page: &str, n: usize) -> u32 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (path, page, n, std::time::SystemTime::now()).hash(&mut h);
+    (path, page, n, web_time::SystemTime::now()).hash(&mut h);
     h.finish() as u32
 }
 

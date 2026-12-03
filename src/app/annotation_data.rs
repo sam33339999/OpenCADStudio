@@ -303,8 +303,8 @@ fn put_data_link_entry(doc: &mut Document, handle: Handle, name: &str) {
 
 /// The link's last-update time (UTC).
 pub(crate) fn stamp_data_link(link: &mut DataLink) {
-    let elapsed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let elapsed = web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
         .unwrap_or_default();
     let seconds = elapsed.as_secs() as i64;
     let (year, month, day) = crate::patreon::civil_from_days(seconds.div_euclid(86_400));

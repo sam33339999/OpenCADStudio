@@ -534,7 +534,7 @@ fn render_pdf_bytes_impl(
     title: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     let mut lo = render_pdf_document(pages, plot_style, FontEmbedding::Subset)?;
-    set_document_info(&mut lo, title, std::time::SystemTime::now());
+    set_document_info(&mut lo, title, web_time::SystemTime::now());
     let precise = if include_geopdf {
         crate::output::geopdf_export::apply_metadata(&mut lo, pages)?
     } else {
@@ -549,7 +549,7 @@ fn render_pdf_bytes_impl(
 pub(crate) fn set_document_info(
     doc: &mut lopdf::Document,
     title: Option<&str>,
-    now: std::time::SystemTime,
+    now: web_time::SystemTime,
 ) {
     use lopdf::{Dictionary, Object, StringFormat};
     let date = Object::String(pdf_date(now).into_bytes(), StringFormat::Literal);
@@ -586,9 +586,9 @@ fn pdf_text_string(text: &str) -> lopdf::Object {
 }
 
 /// `D:YYYYMMDDHHmmSSZ` in UTC (PDF 32000-1 §7.9.4).
-fn pdf_date(time: std::time::SystemTime) -> String {
+fn pdf_date(time: web_time::SystemTime) -> String {
     let secs = time
-        .duration_since(std::time::UNIX_EPOCH)
+        .duration_since(web_time::UNIX_EPOCH)
         .map(|duration| duration.as_secs() as i64)
         .unwrap_or(0);
     let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
@@ -2348,14 +2348,10 @@ fn emit_wire_fills(
 }
 
 fn emit_plot_stamp(ops: &mut Vec<Op>) {
-    // `SystemTime::now` panics on wasm32-unknown-unknown.
-    #[cfg(not(target_arch = "wasm32"))]
-    let timestamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let timestamp = web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0);
-    #[cfg(target_arch = "wasm32")]
-    let timestamp = (js_sys::Date::now() / 1000.0) as u64;
     let user = std::env::var("USER")
         .or_else(|_| std::env::var("USERNAME"))
         .unwrap_or_else(|_| "user".into());

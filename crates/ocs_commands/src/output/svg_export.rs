@@ -1420,8 +1420,8 @@ fn svg_opacity(alpha: f32, transparency: bool) -> String {
 }
 
 pub(super) fn plot_stamp_label() -> String {
-    let timestamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let timestamp = web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let user = std::env::var("USER")

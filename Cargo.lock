@@ -111,6 +111,7 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+ "web-time",
  "windows-sys 0.61.2",
  "winresource",
  "x11rb 0.14.0",
@@ -4839,6 +4840,7 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+ "web-time",
  "windows-sys 0.61.2",
  "x11rb 0.14.0",
 ]
@@ -4882,6 +4884,7 @@ dependencies = [
  "sha2 0.11.1",
  "tempfile",
  "ttf-parser",
+ "web-time",
  "windows-sys 0.61.2",
  "zip",
 ]
@@ -5095,6 +5098,7 @@ dependencies = [
  "ttf-parser",
  "wasm-bindgen",
  "web-sys",
+ "web-time",
  "zip",
 ]
 
@@ -5121,6 +5125,7 @@ dependencies = [
  "opencaddocument",
  "rustc-hash 2.1.3",
  "serde",
+ "web-time",
 ]
 
 [[package]]
@@ -5178,6 +5183,7 @@ dependencies = [
  "svgtypes 0.16.2",
  "tempfile",
  "web-sys",
+ "web-time",
  "windows-sys 0.61.2",
 ]
 

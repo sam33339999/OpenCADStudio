@@ -458,8 +458,8 @@ impl canvas::Program<Message> for Spinner {
         _cursor: iced::mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
-        let millis = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let millis = web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_millis() % 1000);
         let start = millis as f32 / 1000.0 * std::f32::consts::TAU;
         let arc = canvas::Path::new(|path| {

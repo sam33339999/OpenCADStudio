@@ -2362,7 +2362,7 @@ pub(crate) struct QuadMenu {
     pub quad_panels: Vec<crate::ui::popup::quad_menu::QuadPanel>,
     /// When the qualifying hover dwell began while the quad is closed
     /// (`None` = not dwelling). The settled rollover pick arms and reads it.
-    pub quad_hover_since: Option<std::time::Instant>,
+    pub quad_hover_since: Option<web_time::Instant>,
     /// The last settled-rollover pick the quad's hover dwell ran: its
     /// cursor point, the move sequence that had armed the dwell, and the
     /// cheap scene tokens the pick reads. While the quad dwell is counting
@@ -2484,7 +2484,7 @@ pub(crate) struct PluginHost {
     pub(crate) plugin_dialog_state: Option<crate::ui::window::plugin_dialog::PluginDialogState>,
     /// Last plugin list-box row click (control key, row, time): a second
     /// click on the same row within 400 ms is a double click.
-    pub(crate) last_list_click: Option<(String, usize, std::time::Instant)>,
+    pub(crate) last_list_click: Option<(String, usize, web_time::Instant)>,
     /// Numeric mapping for PanelId::Plugin(u32).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) plugin_panel_ids: std::collections::HashMap<String, u32>,

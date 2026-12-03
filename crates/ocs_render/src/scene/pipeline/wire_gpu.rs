@@ -1362,7 +1362,7 @@ impl BlockWireGpu {
         track: bool,
     ) -> (Vec<Self>, Option<BlockTracking>) {
         let BlockWireTarget { const_bgl, mode } = target;
-        let block_started = crate::perf::enabled().then(std::time::Instant::now);
+        let block_started = crate::perf::enabled().then(web_time::Instant::now);
         let block_mark = |stage: &str| {
             if let Some(started) = block_started {
                 crate::perf_record!(

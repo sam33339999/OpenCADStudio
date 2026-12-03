@@ -15,6 +15,9 @@ test-hooks = ["ocs_model/test-hooks", "ocs_io/test-hooks", "ocs_render/test-hook
 workspace = true
 
 [dependencies]
+# `std::time::{Instant, SystemTime}::now` panic on wasm32-unknown-unknown;
+# web-time re-exports std on native and uses the browser clock on wasm.
+web-time = "1"
 ocs_base = { path = "../ocs_base" }
 ocs_model = { path = "../ocs_model" }
 ocs_io = { path = "../ocs_io" }

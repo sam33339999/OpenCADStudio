@@ -45,6 +45,9 @@ undocumented_unsafe_blocks = "warn"
 winresource = "0.1"
 
 [dependencies]
+# `std::time::{Instant, SystemTime}::now` panic on wasm32-unknown-unknown;
+# web-time re-exports std on native and uses the browser clock on wasm.
+web-time = "1"
 ocs_base = { path = "crates/ocs_base" }
 ocs_model = { path = "crates/ocs_model" }
 ocs_io = { path = "crates/ocs_io" }

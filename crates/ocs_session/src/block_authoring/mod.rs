@@ -673,8 +673,8 @@ pub fn tag_members(document: &mut Document, definition: Handle) {
 pub fn new_guid() -> String {
     let mut bytes = [0u8; 16];
     if getrandom::fill(&mut bytes).is_err() {
-        let seed = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let seed = web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_nanos());
         bytes = seed.to_le_bytes();
     }

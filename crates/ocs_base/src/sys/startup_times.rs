@@ -9,7 +9,7 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
-use std::time::Instant;
+use web_time::Instant;
 
 fn start() -> &'static Instant {
     static START: OnceLock<Instant> = OnceLock::new();

@@ -1108,7 +1108,7 @@ impl OpenCADStudio {
     /// Records a plugin list-box row click; true when it is the second click
     /// on the same row of the same control within 400 ms (a double click).
     fn list_double_click(&mut self, key: String, idx: usize) -> bool {
-        let now = std::time::Instant::now();
+        let now = web_time::Instant::now();
         let double = self.plugins.last_list_click.as_ref().is_some_and(|(k, i, t)| {
             *k == key && *i == idx && now.duration_since(*t) <= std::time::Duration::from_millis(400)
         });

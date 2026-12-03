@@ -343,7 +343,7 @@ impl StorageHatchBatch {
         // Triangulating every unique source is the bulk of a rebuild and each
         // fill is independent, so run them in parallel; the ordered collect
         // keeps the meshes aligned with `groups`.
-        let chunk_started = crate::perf::enabled().then(std::time::Instant::now);
+        let chunk_started = crate::perf::enabled().then(web_time::Instant::now);
         let keys: Vec<usize> = groups
             .iter()
             .map(|group| std::sync::Arc::as_ptr(&group[0].boundary) as usize)

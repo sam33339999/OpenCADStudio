@@ -1230,7 +1230,7 @@ impl OpenCADStudio {
             // this first settle.
             None => {
                 let already_due = rest_ms >= self.prefs.quad_hover_delay_ms;
-                self.quad_menu.quad_hover_since = Some(std::time::Instant::now());
+                self.quad_menu.quad_hover_since = Some(web_time::Instant::now());
                 already_due
             }
         };
