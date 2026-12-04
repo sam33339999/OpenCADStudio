@@ -6,9 +6,6 @@ pub fn run() -> iced::Result {
     // UI text follows the desktop's interface font: generic sans-serif, iced's
     // default font, is remapped to it before the first window opens.
     crate::sys::startup_times::mark("run: entry");
-    // The memory free before any drawing is read: the large surface
-    // question measures surfaces against it.
-    let _ = crate::sysinfo::system_info();
     crate::sys::ui_font::apply(crate::sys::ui_font::detect().as_ref());
     crate::sys::startup_times::mark("run: ui_font applied");
     iced::daemon(
@@ -49,7 +46,10 @@ pub fn run() -> iced::Result {
             concat!("Open CAD Studio ", env!("OCS_APP_VERSION")).to_string()
         }
     })
-    .theme(|state: &OpenCADStudio, _| state.theme.active_theme.clone())
+    .theme(|state: &OpenCADStudio, _| {
+        crate::ui::style::readable::set_exact_icon_accents(state.theme.ui_theme.exact_icon_colors);
+        state.theme.active_theme.clone()
+    })
     .font(iced_aw::ICED_AW_FONT_BYTES)
     .run()
     .inspect(|()| {
@@ -114,7 +114,10 @@ pub fn run_web() -> iced::Result {
     .title(|_state: &OpenCADStudio| {
         concat!("Open CAD Studio ", env!("OCS_APP_VERSION")).to_string()
     })
-    .theme(|state: &OpenCADStudio| state.theme.active_theme.clone())
+    .theme(|state: &OpenCADStudio| {
+        crate::ui::style::readable::set_exact_icon_accents(state.theme.ui_theme.exact_icon_colors);
+        state.theme.active_theme.clone()
+    })
     .backend(iced::Backend::Hardware(iced::backend::Api::OpenGL))
     // No MSAA for canvas geometry: WebGL resolves the multisampled target with
     // the last draw's scissor still on, so only that rectangle came through.

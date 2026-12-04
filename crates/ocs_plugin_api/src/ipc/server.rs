@@ -429,6 +429,27 @@ pub fn handle_plugin_request(
             PluginResponse::GeoLocationSet(host.set_geo_location(&location))
         }
         RemoveGeoLocation => PluginResponse::GeoLocationRemoved(host.remove_geo_location()),
+        Xrefs => PluginResponse::Xrefs(host.xrefs()),
+        SetRibbonEnabled { tool_id, enabled } => {
+            PluginResponse::RibbonEnabledSet(host.set_ribbon_enabled(&tool_id, enabled))
+        }
+        SetStatusText { slot, text } => {
+            PluginResponse::StatusTextSet(host.set_status_text(&slot, text.as_deref()))
+        }
+        UpdateEntities(entities) => {
+            if entities.len() > MAX_BATCH_ENTITIES {
+                batch_budget_error("update_entities", entities.len(), MAX_BATCH_ENTITIES)
+            } else {
+                PluginResponse::Bools(host.update_entities(entities))
+            }
+        }
+        RemoveEntities { handles } => {
+            if handles.len() > MAX_BATCH_HANDLES {
+                batch_budget_error("remove_entities", handles.len(), MAX_BATCH_HANDLES)
+            } else {
+                PluginResponse::Bools(host.remove_entities(handles))
+            }
+        }
     }
 }
 

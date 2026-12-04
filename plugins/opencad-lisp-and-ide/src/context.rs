@@ -138,6 +138,8 @@ impl DebugHost {
         unsafe {
             if (*doc_ptr).is_none() {
                 let mut d_out = CadDocument::new();
+                // Zeros as a new drawing suppresses them (its ISO-25 style).
+                d_out.header.dim_zero_suppression = 8;
                 if let Some(bridge) = active_interactive() {
                     if let Ok(guard) = bridge.doc_snapshot.lock() {
                         if let Some(ref d) = *guard {
@@ -171,6 +173,8 @@ impl HostApi for DebugHost {
         unsafe {
             if (*doc_ptr).is_none() {
                 let mut d_out = CadDocument::new();
+                // Zeros as a new drawing suppresses them (its ISO-25 style).
+                d_out.header.dim_zero_suppression = 8;
                 if let Some(bridge) = active_interactive() {
                     if let Ok(guard) = bridge.doc_snapshot.lock() {
                         if let Some(ref d) = *guard {
@@ -217,12 +221,16 @@ impl HostApi for DebugHost {
         doc.add_entity(entity).unwrap_or_default()
     }
     fn add_entities(&mut self, entities: Vec<ocs_plugin_api::host::EntityType>) -> Vec<ocs_plugin_api::host::Handle> {
+        if entities.is_empty() {
+            return Vec::new();
+        }
         if let Some(s) = &self.sender {
             use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
             match s.request(PluginRequest::AddEntities(entities.clone())) {
                 Ok(PluginResponse::Handles(hs)) => {
                     let _ = s.request(PluginRequest::SetDirty);
                     let _ = s.request(PluginRequest::BumpGeometry);
+                    unsafe { *self.doc.get() = None; }
                     return hs;
                 }
                 _ => {}
@@ -238,6 +246,7 @@ impl HostApi for DebugHost {
                 Ok(PluginResponse::Bool(b)) => {
                     let _ = s.request(PluginRequest::SetDirty);
                     let _ = s.request(PluginRequest::BumpGeometry);
+                    unsafe { *self.doc.get() = None; }
                     return b;
                 }
                 _ => {}
@@ -251,6 +260,37 @@ impl HostApi for DebugHost {
         }
         false
     }
+    fn update_entities(&mut self, entities: Vec<ocs_plugin_api::host::EntityType>) -> Vec<bool> {
+        if entities.is_empty() {
+            return Vec::new();
+        }
+        if let Some(s) = &self.sender {
+            use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
+            let len = entities.len();
+            if let Ok(PluginResponse::Bools(results)) =
+                s.request(PluginRequest::UpdateEntities(entities))
+            {
+                let _ = s.request(PluginRequest::SetDirty);
+                let _ = s.request(PluginRequest::BumpGeometry);
+                unsafe { *self.doc.get() = None; }
+                return results;
+            }
+            return vec![false; len];
+        }
+        let doc = self.ensure_doc();
+        entities
+            .into_iter()
+            .map(|entity| {
+                let handle = entity.common().handle;
+                if let Some(slot) = doc.get_entity_mut(handle) {
+                    *slot = entity;
+                    true
+                } else {
+                    false
+                }
+            })
+            .collect()
+    }
     fn remove_entity(&mut self, handle: ocs_plugin_api::host::Handle) -> bool {
         if let Some(s) = &self.sender {
             use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
@@ -258,6 +298,7 @@ impl HostApi for DebugHost {
                 Ok(PluginResponse::Bool(b)) => {
                     let _ = s.request(PluginRequest::SetDirty);
                     let _ = s.request(PluginRequest::BumpGeometry);
+                    unsafe { *self.doc.get() = None; }
                     return b;
                 }
                 _ => {}
@@ -265,6 +306,29 @@ impl HostApi for DebugHost {
             return false;
         }
         self.ensure_doc().remove_entity(handle).is_some()
+    }
+    fn remove_entities(&mut self, handles: Vec<ocs_plugin_api::host::Handle>) -> Vec<bool> {
+        if handles.is_empty() {
+            return Vec::new();
+        }
+        if let Some(s) = &self.sender {
+            use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
+            let len = handles.len();
+            if let Ok(PluginResponse::Bools(results)) =
+                s.request(PluginRequest::RemoveEntities { handles })
+            {
+                let _ = s.request(PluginRequest::SetDirty);
+                let _ = s.request(PluginRequest::BumpGeometry);
+                unsafe { *self.doc.get() = None; }
+                return results;
+            }
+            return vec![false; len];
+        }
+        let doc = self.ensure_doc();
+        handles
+            .into_iter()
+            .map(|h| doc.remove_entity(h).is_some())
+            .collect()
     }
     fn bump_geometry(&mut self) {
         if let Some(s) = &self.sender {
@@ -483,7 +547,7 @@ impl HostApi for DebugHost {
                 }
                 Ok(record.handle)
             }
-            ocs_plugin_api::host::TableOperation::BlockCreate { name, entities, erase_originals, description, .. } => {
+            ocs_plugin_api::host::TableOperation::BlockCreate { name, entities, base_point, erase_originals, description } => {
                 use ocs_plugin_api::host::codec::entities::{Block, BlockEnd};
                 use ocs_plugin_api::host::EntityType;
                 let doc = self.ensure_doc();
@@ -499,9 +563,11 @@ impl HostApi for DebugHost {
                 record.block_entity_handle = doc.allocate_handle();
                 record.block_end_handle = doc.allocate_handle();
                 record.description = description.unwrap_or_default();
+                record.base_point = ocs_plugin_api::host::codec::types::Vector3::new(base_point[0], base_point[1], base_point[2]);
+                let base = record.base_point;
                 let (owner, begin, end) = (record.handle, record.block_entity_handle, record.block_end_handle);
                 let _ = doc.block_records.add(record);
-                let mut members = vec![(EntityType::Block(Block::new(name, Default::default())), begin)];
+                let mut members = vec![(EntityType::Block(Block::new(name, base)), begin)];
                 members.extend(copies.into_iter().map(|e| (e, ocs_plugin_api::host::Handle::NULL)));
                 members.push((EntityType::BlockEnd(BlockEnd::new()), end));
                 for (mut entity, handle) in members {
@@ -530,6 +596,14 @@ impl HostApi for DebugHost {
                     doc.remove_entity(*handle);
                 }
                 Ok(record.handle)
+            }
+            #[cfg(test)]
+            ocs_plugin_api::host::TableOperation::BlockVisibilitySet { insert, state } => {
+                crate::rust_lisp::dynamic_blocks::tests::host_sets_state(
+                    self.ensure_doc(),
+                    insert,
+                    &state,
+                )
             }
             _ => Ok(ocs_plugin_api::host::Handle::new(1)),
         }
@@ -717,6 +791,7 @@ fn start_interactive_bridge(
     mode: crate::interactive::InteractionMode,
     dialog: Option<ocs_plugin_api::dialog::DialogDef>,
 ) -> Result<Arc<LispInteractiveBridge>, String> {
+    crate::rust_lisp::flush_global_host_writes();
     crate::rust_lisp::flush_lisp_output();
     if let Some(bridge) = active_interactive() {
         return Ok(bridge);

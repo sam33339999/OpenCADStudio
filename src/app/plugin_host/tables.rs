@@ -1,5 +1,6 @@
 // Layers, tables, linetypes, layouts, blocks and styles.
 
+use super::entities::fill_scripted_hatch;
 use super::validation::{block_nests, validated_layer_name, validated_symbol_name};
 use super::*;
 
@@ -238,12 +239,25 @@ impl<'a> HostSession<'a> {
                 self.custom_properties_set(properties)
             }
             TableOperation::BlockUnitsSet { name, units } => self.block_units_set(&name, units),
+            TableOperation::BlockVisibilitySet { insert, state } => {
+                self.block_visibility_set(insert, &state)
+            }
+            TableOperation::GroupCreate { name, members } => self.group_create(&name, &members),
+            TableOperation::GroupAppend { name, members } => self.group_append(&name, &members),
+            TableOperation::GroupRemove { name, members } => self.group_remove(&name, &members),
+            TableOperation::GroupDelete { name } => self.group_delete(&name),
+            TableOperation::DrawingSaveAs { path } => self.drawing_save_as(&path),
             other @ TableOperation::DrawingPropertiesSet { .. } => {
                 self.drawing_properties_set(other)
             }
             TableOperation::DrawingOpen { path, layout } => {
                 self.drawing_open(path.trim(), layout.as_deref())
             }
+            TableOperation::CivilPointStylesSet {
+                object,
+                style,
+                label_style,
+            } => self.civil_point_styles_set(object, style, label_style),
             TableOperation::LayerViewportColor {
                 layers,
                 layout,
@@ -686,6 +700,96 @@ impl<'a> HostSession<'a> {
         Ok(handle)
     }
 
+    /// `TableOperation::BlockVisibilitySet`: the Visibility row of a block
+    /// reference.
+    fn block_visibility_set(&mut self, insert: Handle, state: &str) -> Result<Handle, String> {
+        let index = OpenCADStudio::visibility_state_index(self.document(), insert, state)?;
+        let scene = &self.app.tabs[self.tab].scene;
+        if scene.is_layer_locked(insert) {
+            return Err(format!("entity {insert:?} is on a locked layer"));
+        }
+        if scene.native_edit_disabled(insert) {
+            return Err(format!("entity {insert:?} cannot be edited"));
+        }
+        let Some(index) = index else {
+            return Ok(insert);
+        };
+        self.push_undo("Visibility State");
+        if !OpenCADStudio::set_visibility_state(&mut self.app.tabs[self.tab].scene, insert, index) {
+            return Err(format!("visibility state \"{state}\" could not be shown"));
+        }
+        self.finish_block_change();
+        self.refresh_grips_of_active_tab();
+        Ok(insert)
+    }
+
+    /// `HostApi::xrefs`: the External References palette's list, a DWG
+    /// xref with its model-space references and their bounds.
+    pub fn xrefs(&mut self) -> Vec<ocs_plugin_api::host::XrefInfo> {
+        use crate::io::xref_model::{RefKind, RefStatus};
+        let entries = self.app.refresh_xref_report(self.tab);
+        let scene = &self.app.tabs[self.tab].scene;
+        let document = &scene.session.document;
+        let model = scene.model_space_block_handle();
+        entries
+            .iter()
+            .map(|entry| {
+                let placed: Vec<&document::entities::Insert> =
+                    if entry.kind == RefKind::DwgXref && entry.parent_key.is_none() {
+                        document
+                            .entities()
+                            .filter_map(|entity| match entity {
+                                EntityType::Insert(insert)
+                                    if insert.common.owner_handle == model
+                                        && insert.block_name.eq_ignore_ascii_case(&entry.name) =>
+                                {
+                                    Some(insert)
+                                }
+                                _ => None,
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                let local = (entry.status == RefStatus::Loaded)
+                    .then(|| document.block_records.get(&entry.name))
+                    .flatten()
+                    .and_then(|record| scene.visible_block_bounds(record.handle));
+                let extents = local.and_then(|(lo, hi)| {
+                    let mut bounds: Option<([f64; 3], [f64; 3])> = None;
+                    for insert in &placed {
+                        let transform = crate::scene::render_graph::insert_transform(document, insert);
+                        for corner in 0..8 {
+                            let pick = |bit: usize, a: f64, b: f64| if corner & bit == 0 { a } else { b };
+                            let p = transform.apply(document::types::Vector3::new(
+                                pick(1, lo.x, hi.x),
+                                pick(2, lo.y, hi.y),
+                                pick(4, lo.z, hi.z),
+                            ));
+                            let p = [p.x, p.y, p.z];
+                            let (min, max) = bounds.get_or_insert((p, p));
+                            for axis in 0..3 {
+                                min[axis] = min[axis].min(p[axis]);
+                                max[axis] = max[axis].max(p[axis]);
+                            }
+                        }
+                    }
+                    bounds
+                });
+                ocs_plugin_api::host::XrefInfo {
+                    name: entry.name.clone(),
+                    kind: crate::app::control::xrefs::kind_name(entry.kind).to_owned(),
+                    status: crate::app::control::ref_status_name(entry.status).to_owned(),
+                    saved_path: entry.saved_path.clone(),
+                    resolved_path: entry.found_at.clone(),
+                    nested: entry.parent_key.is_some(),
+                    inserts: placed.iter().map(|insert| insert.common.handle).collect(),
+                    extents,
+                }
+            })
+            .collect()
+    }
+
     /// `TableOperation::DrawingPropertiesSet`: what DWGPROPS OK does with the
     /// listed values, the custom list replaced whole when given.
     fn drawing_properties_set(
@@ -782,6 +886,56 @@ impl<'a> HostSession<'a> {
                 Ok(Handle::NULL)
             }
         }
+    }
+
+    /// `TableOperation::CivilPointStylesSet`: the styles a point group's
+    /// properties (or a COGO point's label style) set, in one undo step.
+    fn civil_point_styles_set(
+        &mut self,
+        object: Handle,
+        style: Option<Handle>,
+        label_style: Option<Handle>,
+    ) -> Result<Handle, String> {
+        use document::classes::civil as c3d;
+        use document::objects::ObjectType;
+        let doc = &self.app.tabs[self.tab].scene.session.document;
+        // A point group keeps the style it is not given.
+        let group = match doc.objects.get(&object) {
+            Some(ObjectType::Arch(a)) if a.dxf_name == "AECC_POINT_PG" => {
+                let refs = a.decode().handles;
+                Some((
+                    style.map_or(refs.get(1).copied().unwrap_or(0), |h| h.value()),
+                    label_style.map_or(refs.first().copied().unwrap_or(0), |h| h.value()),
+                ))
+            }
+            _ => None,
+        };
+        let point_label = match (group, style, label_style) {
+            (Some(_), _, _) => None,
+            (None, Some(_), _) => {
+                return Err("a COGO point takes a label style only; its point group gives the point style".to_owned())
+            }
+            (None, None, None) => return Err("no style given".to_owned()),
+            (None, None, Some(label)) => Some(label),
+        };
+        let own_scope = !self.undo_group_open();
+        self.push_undo("Civil point styles");
+        let doc = &mut self.app.tabs[self.tab].scene.session.document;
+        let result = match (group, point_label) {
+            (Some((style, label)), _) => c3d::set_point_group_styles(doc, object, style, label),
+            (None, Some(label)) => c3d::set_cogo_point_label_style(doc, object, label),
+            (None, None) => unreachable!("checked above"),
+        };
+        if let Err(error) = result {
+            if own_scope {
+                self.app.discard_last_undo_entry(self.tab);
+            }
+            return Err(error.to_string());
+        }
+        self.app.tabs[self.tab].dirty = true;
+        self.app.tabs[self.tab].scene.bump_geometry();
+        self.publish_document_view();
+        Ok(object)
     }
 
     /// `TableOperation::LayerViewportColor`: what VPLAYER COLOR writes, for
@@ -1033,7 +1187,11 @@ impl<'a> HostSession<'a> {
                     }
                 }
                 entity.common_mut().owner_handle = record_handle;
-                ocs_plugin_api::entity_coverage::validate_new_canvas_entity(&entity)?;
+                fill_scripted_hatch(&mut entity)?;
+                // As in a space, a hatch may get its boundary after it is made.
+                if !matches!(&entity, E::Hatch(hatch) if hatch.paths.is_empty()) {
+                    ocs_plugin_api::entity_coverage::validate_new_canvas_entity(&entity)?;
+                }
                 ocs_plugin_api::entity_coverage::bind_canvas_entity_references(
                     self.document(),
                     &mut entity,

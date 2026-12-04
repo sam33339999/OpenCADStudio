@@ -1,3 +1,10 @@
+/// What `CadBridge::set_var` answers for a value the variable does not take; setvar turns it
+/// into the reference's message with the name and the value.
+pub const SETVAR_REJECTED: &str = "variable setting rejected";
+/// What `ent_mod` returns for a change it refused without an error:
+/// `entmod` then gives nil, as in the reference.
+pub const ENTMOD_REFUSED: &str = "entmod refused";
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum GrReadEvent {
     Key(i64),
@@ -44,6 +51,28 @@ pub enum TableEdit {
     InsertionPoint([f64; 3]),
 }
 
+/// A change to a HATCH for [`CadBridge::hatch_edit`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum HatchEdit {
+    /// A closed boundary from these objects; `flags` as in group 92.
+    Loop {
+        flags: u32,
+        objects: Vec<u64>,
+    },
+    Evaluate,
+    Scale(f64),
+    Angle(f64),
+    /// `kind` as in group 76.
+    Pattern {
+        kind: i64,
+        name: String,
+    },
+    Associative(bool),
+    /// As in group 75.
+    Style(i64),
+    Transform([[f64; 4]; 4]),
+}
+
 /// Runs an open dialog: hands each event to the callback and returns the response.
 pub type DialogLoop = Box<dyn FnOnce(&mut dyn FnMut(&str) -> Result<String, String>) -> Result<String, String>>;
 
@@ -63,6 +92,22 @@ pub enum TableQuery {
     ColumnWidth(usize),
     KindTextStyle(i64),
     KindTextHeight(i64),
+}
+
+/// One value a dynamic block lets the user choose on an insert.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DynamicProperty {
+    /// The parameter object it comes from; one parameter can give two properties.
+    pub parameter: u64,
+    pub name: String,
+    pub description: String,
+    /// 0 none, 1 angle in radians, 2 distance, 3 area.
+    pub units: i16,
+    pub show: bool,
+    pub read_only: bool,
+    pub value: DxfValue,
+    /// The choices; empty when any value goes.
+    pub allowed: Vec<DxfValue>,
 }
 
 /// Block definition settings; `None` = not stated, or leave as it is.
@@ -133,13 +178,75 @@ pub trait CadBridge: Send + Sync {
         Err("drawing properties cannot be changed in this host".into())
     }
 
+    fn hatch_edit(&mut self, _handle: u64, _edit: &HatchEdit) -> Result<(), String> {
+        Err("hatches cannot be changed in this host".into())
+    }
+
+    /// Copy a hatch, mirrored about the line through two points when they are given.
+    fn hatch_copy(
+        &mut self,
+        _handle: u64,
+        _mirror: Option<([f64; 3], [f64; 3])>,
+    ) -> Result<u64, String> {
+        Err("hatches cannot be copied in this host".into())
+    }
+
+    fn hatch_area(&self, _handle: u64) -> Result<f64, String> {
+        Err("the area of a hatch is not known in this host".into())
+    }
+
     /// Settings of a block definition, every field filled; `None` when there is no such block.
     fn block_props(&self, _name: &str) -> Option<BlockProps> {
         None
     }
 
+    /// Lower and upper corner of the box around an entity, an error when it has none; `None`
+    /// when the host leaves it to the groups `ent_get` returns.
+    #[allow(clippy::type_complexity)]
+    fn entity_extents(&self, _handle: u64) -> Option<Result<([f64; 3], [f64; 3]), String>> {
+        None
+    }
+
     /// The entities of a block definition in order; `None` when there is no such block.
     fn block_members(&self, _name: &str) -> Option<Vec<u64>> {
+        None
+    }
+
+    /// Handle of the table record of a block definition.
+    fn block_record(&self, _name: &str) -> Option<u64> {
+        None
+    }
+
+    /// Name of the block definition whose table record is `record`.
+    fn block_record_name(&self, _record: u64) -> Option<String> {
+        None
+    }
+
+    fn block_is_dynamic(&self, _name: &str) -> bool {
+        false
+    }
+
+    /// The properties of an insert made from the dynamic block `definition`.
+    fn dynamic_properties(
+        &self,
+        _definition: &str,
+        _insert: u64,
+    ) -> Result<Vec<DynamicProperty>, String> {
+        Ok(Vec::new())
+    }
+
+    /// Give an insert one of the states of its visibility parameter.
+    fn set_visibility_state(
+        &mut self,
+        _insert: u64,
+        _parameter: u64,
+        _state: &str,
+    ) -> Result<(), String> {
+        Err("Visibility states cannot be changed in this host".into())
+    }
+
+    /// Extension dictionary of an entity or of a block's table record.
+    fn extension_dictionary(&self, _owner: u64) -> Option<u64> {
         None
     }
 
@@ -176,6 +283,11 @@ pub trait CadBridge: Send + Sync {
         Err("tables are not available in this host".into())
     }
     fn table_get(&self, _handle: u64, _query: TableQuery) -> Result<DxfValue, String> {
+        Err("tables are not available in this host".into())
+    }
+    /// The cell of table `handle` under `point` seen along the table's normal, as
+    /// (row, column); a merged cell answers with its top-left cell. `None`: no cell there.
+    fn table_hit_test(&self, _handle: u64, _point: [f64; 3]) -> Result<Option<(usize, usize)>, String> {
         Err("tables are not available in this host".into())
     }
 
@@ -238,6 +350,16 @@ pub trait CadBridge: Send + Sync {
 
     fn show_dialog(&mut self, _dialog_json: &str) -> Result<String, String> {
         Err("Dialogs not supported by this CAD host".to_string())
+    }
+
+    /// The RGB of colour number `index` (1-255). `None`: the host has no colour table.
+    fn aci_rgb(&self, _index: u8) -> Option<[u8; 3]> {
+        None
+    }
+
+    /// The colour number (1-255) nearest to `rgb`. `None`: the host has no colour table.
+    fn nearest_aci(&self, _rgb: [u8; 3]) -> Option<u8> {
+        None
     }
 
     fn show_dialog_interactive(
@@ -380,6 +502,62 @@ pub trait CadBridge: Send + Sync {
     /// Put the paper-space layouts in this order; `names` lists each of them once.
     fn set_layout_order(&mut self, _names: &[String]) -> Result<(), String> {
         Err("layout tabs cannot be reordered in this host".into())
+    }
+
+    /// Add an empty paper-space layout called `name`, as the last tab.
+    fn add_layout(&mut self, _name: &str) -> Result<(), String> {
+        Err("layouts cannot be added in this host".into())
+    }
+
+    /// Name of the block that holds the entities of a layout (`Model` too).
+    fn layout_block_name(&self, _layout: &str) -> Option<String> {
+        None
+    }
+
+    /// Give paper-space layout `to` the sheet size, rotation and plot scale of `from`.
+    fn copy_page_setup(&mut self, _from: &str, _to: &str) -> Result<(), String> {
+        Err("page setups cannot be copied in this host".into())
+    }
+
+    /// Copy an entity, with what it owns (attributes), into the layout whose block is called
+    /// `block`; returns the copy.
+    fn copy_entity_to_layout_block(&mut self, _handle: u64, _block: &str) -> Result<u64, String> {
+        Err("entities cannot be copied to another layout in this host".into())
+    }
+
+    /// The names of the drawing's named groups.
+    fn group_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// The entities of group `name`, in order; `None` when there is no such group.
+    fn group_members(&self, _name: &str) -> Option<Vec<u64>> {
+        None
+    }
+
+    /// Add an empty named group.
+    fn add_group(&mut self, _name: &str) -> Result<(), String> {
+        Err("groups cannot be added in this host".into())
+    }
+
+    /// Append these entities to group `name`; those already in it stay once.
+    fn append_to_group(&mut self, _name: &str, _handles: &[u64]) -> Result<(), String> {
+        Err("groups cannot be changed in this host".into())
+    }
+
+    /// Take these entities out of group `name`.
+    fn remove_from_group(&mut self, _name: &str, _handles: &[u64]) -> Result<(), String> {
+        Err("groups cannot be changed in this host".into())
+    }
+
+    /// Delete group `name`; its entities stay.
+    fn delete_group(&mut self, _name: &str) -> Result<(), String> {
+        Err("groups cannot be changed in this host".into())
+    }
+
+    /// Save the drawing to `path`, which then is its file.
+    fn save_document_as(&mut self, _path: &str) -> Result<(), String> {
+        Err("the drawing cannot be saved from LISP in this host".into())
     }
 
     // Transient graphics & low-level input (redraw / grdraw / grvecs / grread)

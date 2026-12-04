@@ -8,7 +8,9 @@ pub mod dispatcher;
 pub mod ribbon;
 pub mod ide;
 pub mod rust_lisp;
+mod reactor_events;
 mod table_ops;
+mod write_batch;
 pub mod appload;
 
 use ocs_plugin_api::export_plugin;
@@ -57,6 +59,7 @@ impl BuiltinPlugin for OpenCadLispPlugin {
             }
             HostNotification::SelectionChangedV4 { tab_id, handles } => {
                 context::set_active_tab_id(tab_id);
+                reactor_events::selection_changed(tab_id);
                 let u64s: Vec<u64> = handles.into_iter().map(|h| h.value()).collect();
                 interactive::update_selection(u64s.clone());
                 ide::server::ide_selection_changed(u64s);
@@ -66,13 +69,30 @@ impl BuiltinPlugin for OpenCadLispPlugin {
                 let _ = rust_lisp::ensure_tab_initialized_headless(tab_id);
             }
             HostNotification::DocumentTabClosed { tab_id } => {
+                reactor_events::tab_closed(tab_id);
                 rust_lisp::clean_tab_state(tab_id);
             }
+            HostNotification::CommandStateChanged { tab_id, command } => {
+                context::set_active_tab_id(tab_id);
+                reactor_events::command_state_changed(tab_id, command);
+            }
+            HostNotification::SelectionChangedDigest { tab_id, .. } => {
+                context::set_active_tab_id(tab_id);
+                reactor_events::selection_changed(tab_id);
+            }
+            HostNotification::DocumentChangedDelta { tab_id, modified, deleted, full_refresh_required, .. } => {
+                context::set_active_tab_id(tab_id);
+                let values = |hs: Vec<ocs_plugin_api::host::Handle>| hs.into_iter().map(|h| h.value()).collect();
+                reactor_events::document_changed(tab_id, values(modified), values(deleted), full_refresh_required);
+            }
+            HostNotification::DocumentChangedRegions { tab_id, entities, .. } => {
+                context::set_active_tab_id(tab_id);
+                // An empty list means the host does not know what changed.
+                let all = entities.is_empty();
+                reactor_events::document_changed(tab_id, entities.into_iter().map(|h| h.value()).collect(), Vec::new(), all);
+            }
             HostNotification::DocumentChangedV4 { tab_id, .. }
-            | HostNotification::CommandStateChanged { tab_id, .. }
-            | HostNotification::DrawingChanged { tab_id, .. }
-            | HostNotification::DocumentChangedRegions { tab_id, .. }
-            | HostNotification::DocumentChangedDelta { tab_id, .. } => {
+            | HostNotification::DrawingChanged { tab_id, .. } => {
                 context::set_active_tab_id(tab_id);
             }
             HostNotification::PanelAction { panel_id, control_id, action, value } => {
@@ -158,6 +178,7 @@ mod tests {
         pub selection: Vec<Handle>,
         pub registered_panels: Vec<ocs_plugin_api::dialog::PanelDef>,
         pub toggled_panels: Vec<(String, Option<bool>)>,
+        pub batch_calls: Vec<String>,
     }
 
     impl MockHost {
@@ -184,6 +205,7 @@ mod tests {
                 selection: Vec::new(),
                 registered_panels: Vec::new(),
                 toggled_panels: Vec::new(),
+                batch_calls: Vec::new(),
             }
         }
     }
@@ -197,7 +219,59 @@ mod tests {
                 entity.as_entity_mut().set_handle(self.doc.allocate_handle());
             }
             self.undo_events.push("add_entity".to_string());
+            self.batch_calls.push("add_entity".to_string());
             self.doc.add_entity(entity).expect("entity added")
+        }
+        fn add_entities(&mut self, entities: Vec<EntityType>) -> Vec<Handle> {
+            self.batch_calls.push(format!("add_entities:{}", entities.len()));
+            entities
+                .into_iter()
+                .map(|mut entity| {
+                    if entity.common().handle.is_null() {
+                        entity.as_entity_mut().set_handle(self.doc.allocate_handle());
+                    }
+                    self.undo_events.push("add_entity".to_string());
+                    self.doc.add_entity(entity).expect("entity added")
+                })
+                .collect()
+        }
+        fn update_entity(&mut self, entity: EntityType) -> bool {
+            self.batch_calls.push("update_entity".to_string());
+            let handle = entity.common().handle;
+            match self.doc.get_entity_mut(handle) {
+                Some(slot) => {
+                    *slot = entity;
+                    true
+                }
+                None => false,
+            }
+        }
+        fn update_entities(&mut self, entities: Vec<EntityType>) -> Vec<bool> {
+            self.batch_calls.push(format!("update_entities:{}", entities.len()));
+            entities
+                .into_iter()
+                .map(|entity| {
+                    let handle = entity.common().handle;
+                    match self.doc.get_entity_mut(handle) {
+                        Some(slot) => {
+                            *slot = entity;
+                            true
+                        }
+                        None => false,
+                    }
+                })
+                .collect()
+        }
+        fn remove_entity(&mut self, handle: Handle) -> bool {
+            self.batch_calls.push("remove_entity".to_string());
+            self.doc.remove_entity(handle).is_some()
+        }
+        fn remove_entities(&mut self, handles: Vec<Handle>) -> Vec<bool> {
+            self.batch_calls.push(format!("remove_entities:{}", handles.len()));
+            handles
+                .into_iter()
+                .map(|h| self.doc.remove_entity(h).is_some())
+                .collect()
         }
         fn bump_geometry(&mut self) { self.bumped = true; }
         fn read_record(&self, _handle: Handle, _app_name: &str) -> Option<&ocs_plugin_api::host::codec::xdata::ExtendedDataRecord> { None }
@@ -271,6 +345,7 @@ mod tests {
             }))
         }
         fn execute_command(&mut self, cmd: &str) -> bool {
+            self.batch_calls.push(format!("execute_command:{}", cmd.trim()));
             self.commands.push(cmd.to_string());
             self.shared_commands.lock().unwrap().push(cmd.to_string());
             true
@@ -305,6 +380,9 @@ mod tests {
                     }
                 }
                 ocs_plugin_api::host::TableOperation::LayerRename { from, to } => {
+                    if from == "0" {
+                        return Err("layer \"0\" cannot be renamed".to_string());
+                    }
                     if let Some(mut layer) = self.doc.layers.remove(&from) {
                         layer.name = to.clone();
                         let _ = self.doc.layers.add(layer);
@@ -319,6 +397,99 @@ mod tests {
                     } else {
                         Err("Layer not found".to_string())
                     }
+                }
+                ocs_plugin_api::host::TableOperation::LayoutCreate { name } => {
+                    self.doc.add_layout(&name).map_err(|e| e.to_string())
+                }
+                ocs_plugin_api::host::TableOperation::LayoutSetPage { name, paper_size, rotation, scale } => {
+                    let layout = self.doc.objects.values_mut().find_map(|o| match o {
+                        ocs_plugin_api::host::document::objects::ObjectType::Layout(l) if l.name == name => Some(l),
+                        _ => None,
+                    });
+                    let layout = layout.ok_or("Layout not found")?;
+                    if let Some([w, h]) = paper_size {
+                        layout.paper_width = w;
+                        layout.paper_height = h;
+                    }
+                    if let Some(r) = rotation {
+                        layout.plot_rotation = (r / 90) as i16;
+                    }
+                    if let Some([n, d]) = scale {
+                        layout.plot_scale_numerator = n;
+                        layout.plot_scale_denominator = d;
+                    }
+                    Ok(Handle::NULL)
+                }
+                ocs_plugin_api::host::TableOperation::GroupCreate { name, members } => {
+                    use ocs_plugin_api::host::document::objects::{Group, ObjectType};
+                    let taken = self.doc.objects.values().any(|o| {
+                        matches!(o, ObjectType::Group(g) if g.name.eq_ignore_ascii_case(&name))
+                    });
+                    if taken || name.is_empty() {
+                        return Err(format!("group name \"{name}\" refused"));
+                    }
+                    let mut group = Group::new(&name);
+                    group.handle = self.doc.allocate_handle();
+                    group.add_entities(members);
+                    let handle = group.handle;
+                    self.doc.objects.insert(handle, ObjectType::Group(group));
+                    Ok(handle)
+                }
+                ocs_plugin_api::host::TableOperation::GroupAppend { name, members } => {
+                    use ocs_plugin_api::host::document::objects::ObjectType;
+                    if members.iter().any(|h| self.doc.get_entity(*h).is_none()) {
+                        return Err("not an entity".into());
+                    }
+                    let group = self
+                        .doc
+                        .objects
+                        .values_mut()
+                        .find_map(|o| match o {
+                            ObjectType::Group(g) if g.name.eq_ignore_ascii_case(&name) => Some(g),
+                            _ => None,
+                        })
+                        .ok_or("no such group")?;
+                    for handle in members {
+                        if !group.entities.contains(&handle) {
+                            group.entities.push(handle);
+                        }
+                    }
+                    Ok(group.handle)
+                }
+                ocs_plugin_api::host::TableOperation::GroupRemove { name, members } => {
+                    use ocs_plugin_api::host::document::objects::ObjectType;
+                    let group = self
+                        .doc
+                        .objects
+                        .values_mut()
+                        .find_map(|o| match o {
+                            ObjectType::Group(g) if g.name.eq_ignore_ascii_case(&name) => Some(g),
+                            _ => None,
+                        })
+                        .ok_or("no such group")?;
+                    if members.iter().any(|h| !group.entities.contains(h)) {
+                        return Err("not in the group".into());
+                    }
+                    group.entities.retain(|h| !members.contains(h));
+                    Ok(group.handle)
+                }
+                ocs_plugin_api::host::TableOperation::GroupDelete { name } => {
+                    use ocs_plugin_api::host::document::objects::ObjectType;
+                    let handle = self
+                        .doc
+                        .objects
+                        .values()
+                        .find_map(|o| match o {
+                            ObjectType::Group(g) if g.name.eq_ignore_ascii_case(&name) => Some(g.handle),
+                            _ => None,
+                        })
+                        .ok_or("no such group")?;
+                    self.doc.objects.remove(&handle);
+                    Ok(handle)
+                }
+                ocs_plugin_api::host::TableOperation::DrawingSaveAs { path } => {
+                    self.commands.push(format!("SAVEAS {path}"));
+                    Ok(Handle::NULL)
                 }
                 ocs_plugin_api::host::TableOperation::LayoutSetCurrent { name } => {
                     self.sysvars.insert("CTAB".to_string(), ocs_plugin_api::host::HostSettingValue::Text(name));
@@ -341,6 +512,19 @@ mod tests {
                         }
                     }
                     Ok(Handle::NULL)
+                }
+                ocs_plugin_api::host::TableOperation::TextStyleModify { config } => {
+                    let style = self.doc.text_styles.get_mut(&config.name).ok_or("no such style")?;
+                    if let Some(h) = config.height {
+                        style.height = h;
+                    }
+                    if let Some(w) = config.width_factor {
+                        style.width_factor = w;
+                    }
+                    if let Some(a) = config.oblique_angle {
+                        style.oblique_angle = a;
+                    }
+                    Ok(Handle::new(1))
                 }
                 ocs_plugin_api::host::TableOperation::LayerViewportColor { layers, layout, except, color, .. } => {
                     if layers.starts_with("Nothing") {
@@ -458,6 +642,66 @@ mod tests {
     }
 
     #[test]
+    fn celweight_and_cetransparency_are_read_and_set() {
+        let mut host = MockHost::new();
+        let plugin = OpenCadLispPlugin;
+        let cases = [
+            ("(list (getvar \"CELWEIGHT\") (getvar \"CETRANSPARENCY\"))", "(-1 -1)"),
+            ("(setvar \"CELWEIGHT\" 25)", "25"),
+            ("(setvar \"CETRANSPARENCY\" 30)", "30"),
+            ("(list (getvar \"CELWEIGHT\") (getvar \"CETRANSPARENCY\"))", "(25 30)"),
+            // Not a standard lineweight, not a transparency: refused, the value stays.
+            ("(vl-catch-all-error-p (vl-catch-all-apply 'setvar '(\"CELWEIGHT\" 26)))", "T"),
+            ("(vl-catch-all-error-p (vl-catch-all-apply 'setvar '(\"CETRANSPARENCY\" 91)))", "T"),
+            ("(setvar \"CETRANSPARENCY\" -2)", "-2"),
+            ("(list (getvar \"CELWEIGHT\") (getvar \"CETRANSPARENCY\"))", "(25 -2)"),
+        ];
+        for (expr, want) in cases {
+            host.outputs.clear();
+            assert!(plugin.dispatch(&mut host, expr), "{expr}");
+            assert_eq!(host.outputs.last().map(|s| s.as_str()), Some(want), "{expr}");
+        }
+        assert!(host.commands.iter().any(|c| c.trim() == "SETVAR CELWEIGHT 25"), "{:?}", host.commands);
+        assert!(host.commands.iter().any(|c| c.trim() == "SETVAR CETRANSPARENCY 30"), "{:?}", host.commands);
+    }
+
+    #[test]
+    fn angbase_is_set_in_radians() {
+        let mut host = MockHost::new();
+        let plugin = OpenCadLispPlugin;
+        host.outputs.clear();
+        assert!(plugin.dispatch(&mut host, "(setvar \"ANGBASE\" (/ pi 2))"));
+        assert_eq!(host.outputs.last().map(|s| s.as_str()), Some("1.5708"));
+        assert!((host.document().header.angle_base - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+        assert!(host.commands.iter().any(|c| c.trim() == "SETVAR ANGBASE 90"), "{:?}", host.commands);
+    }
+
+    #[test]
+    fn findfile_and_load_dialog_look_in_the_drawing_folder() {
+        use ocs_plugin_api::host::HostSettingValue::Text;
+        let dir = std::env::temp_dir().join("ocs_lisp_findfile_drawing_folder");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("findfile_probe.dcl"), "probe : dialog { label = \"Probe\"; ok_only; }").unwrap();
+        let mut prefix = dir.to_string_lossy().into_owned();
+        prefix.push(std::path::MAIN_SEPARATOR);
+        let mut host = MockHost::new();
+        let plugin = OpenCadLispPlugin;
+        host.sysvars.insert("DWGPREFIX".into(), Text(prefix));
+        let cases = [
+            // A plain path, the way the drawing folder reads.
+            ("(= (findfile \"findfile_probe.dcl\") (strcat (getvar \"DWGPREFIX\") \"findfile_probe.dcl\"))", "T"),
+            ("(findfile \"findfile_missing.dcl\")", "nil"),
+            ("(> (load_dialog \"findfile_probe.dcl\") 0)", "T"),
+        ];
+        for (expr, want) in cases {
+            host.outputs.clear();
+            assert!(plugin.dispatch(&mut host, expr), "{expr}");
+            assert_eq!(host.outputs.last().map(|s| s.as_str()), Some(want), "{expr}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_opencad_lisp_setvar_dynmode_and_ctab_host_dispatch() {
         let mut host = MockHost::new();
         let plugin = OpenCadLispPlugin;
@@ -497,6 +741,140 @@ mod tests {
     }
 
     #[test]
+    fn getvar_gives_host_values_their_type() {
+        use ocs_plugin_api::host::HostSettingValue::{Number, Text};
+        let mut host = MockHost::new();
+        let plugin = OpenCadLispPlugin;
+        host.sysvars.insert("OSMODE".into(), Number(16383.0));
+        host.sysvars.insert("TILEMODE".into(), Number(0.0));
+        host.sysvars.insert("LTSCALE".into(), Number(1.0));
+        host.sysvars.insert("INSBASE".into(), Text("1,2,3".into()));
+        let cases = [
+            ("(logand 16384 (getvar \"OSMODE\"))", "0"),
+            ("(type (getvar \"OSMODE\"))", "INT"),
+            ("(getvar \"TILEMODE\")", "0"),
+            ("(getvar \"LTSCALE\")", "1.0"),
+            ("(getvar \"INSBASE\")", "(1.0 2.0 3.0)"),
+            // Not answered by the host: the local values.
+            ("(logand 8 (getvar \"UNDOCTL\"))", "0"),
+            ("(zerop (getvar \"WORLDUCS\"))", "nil"),
+            ("(getvar \"VIEWDIR\")", "(0.0 0.0 1.0)"),
+            ("(getvar \"UCSXDIR\")", "(1.0 0.0 0.0)"),
+            ("(type (getvar \"PSTYLEMODE\"))", "INT"),
+            ("(type (getvar \"TEMPPREFIX\"))", "STR"),
+        ];
+        for (expr, want) in cases {
+            host.outputs.clear();
+            assert!(plugin.dispatch(&mut host, expr), "{expr}");
+            assert_eq!(host.outputs.last().map(|s| s.as_str()), Some(want), "{expr}");
+        }
+    }
+
+    #[test]
+    fn dimension_variables_come_from_the_drawing() {
+        let mut host = MockHost::new();
+        let plugin = OpenCadLispPlugin;
+        host.doc.header.dim_zero_suppression = 0;
+        host.doc.header.dim_text_height = 4.572;
+        host.doc.header.dim_text_inside_horizontal = true;
+        let cases = [
+            ("(getvar \"DIMZIN\")", "0"),
+            ("(getvar \"DIMTXT\")", "4.572"),
+            ("(getvar \"DIMTIH\")", "1"),
+            // rtos keeps the trailing zeros when DIMZIN says so.
+            ("(rtos 1.5 2 3)", "\"1.500\""),
+            ("(progn (setvar \"DIMZIN\" 8) (rtos 1.5 2 3))", "\"1.5\""),
+            ("(progn (setvar \"DIMPOST\" \"<> mm\") (getvar \"DIMPOST\"))", "\"<> mm\""),
+        ];
+        for (expr, want) in cases {
+            host.outputs.clear();
+            assert!(plugin.dispatch(&mut host, expr), "{expr}");
+            assert_eq!(host.outputs.last().map(|s| s.as_str()), Some(want), "{expr}");
+        }
+        assert_eq!(host.doc.header.dim_zero_suppression, 8);
+        assert_eq!(host.doc.header.dim_post, "<> mm");
+    }
+
+    #[test]
+    fn tblsearch_lists_a_dimension_style() {
+        use ocs_plugin_api::host::codec::tables::DimStyle;
+        let mut host = MockHost::new();
+        let plugin = OpenCadLispPlugin;
+        let mut ds = DimStyle::new("Site");
+        ds.dimtxt = 4.572;
+        ds.dimzin = 0;
+        ds.dimpost = "<> m".into();
+        ds.dimatfit = 3;
+        ds.dimtmove = 1;
+        let _ = host.doc.dim_styles.add(ds);
+        let cases = [
+            ("(length (tblsearch \"DIMSTYLE\" \"Site\"))", "58"),
+            (
+                "(mapcar '(lambda (c) (cdr (assoc c (tblsearch \"DIMSTYLE\" \"Site\")))) '(2 3 140 78 287))",
+                "(\"Site\" \"<> m\" 4.572 0 4)",
+            ),
+            ("(cdr (assoc 78 (tblnext \"DIMSTYLE\" T)))", "8"),
+        ];
+        for (expr, want) in cases {
+            host.outputs.clear();
+            assert!(plugin.dispatch(&mut host, expr), "{expr}");
+            assert_eq!(host.outputs.last().map(|s| s.as_str()), Some(want), "{expr}");
+        }
+    }
+
+    #[test]
+    fn activex_constants_and_ldata_default() {
+        let mut host = MockHost::new();
+        let plugin = OpenCadLispPlugin;
+        let cases = [
+            ("(list acRed acByLayer acTrue acModelSpace acExtendNone acSelectionSetAll)", "(1 256 1 1 0 5)"),
+            ("(list acLnWtByLayer acLnWt025 acAttributeModeConstant acArrowNone)", "(-1 25 2 19)"),
+            ("(progn (vlax-ldata-put \"tdict\" \"k\" 1) (vlax-ldata-get \"tdict\" \"k\" 99))", "1"),
+            ("(vlax-ldata-get \"tdict\" \"nokey\" 99)", "99"),
+            ("(vlax-ldata-get \"tdict\" \"nokey\")", "nil"),
+            // Names match without regard to case; a key keeps its first spelling.
+            ("(progn (vlax-ldata-put \"TDict\" \"kB\" 2) (vlax-ldata-get \"tdict\" \"KB\"))", "2"),
+            ("(progn (vlax-ldata-put \"tdict\" \"z\" \"s\") (vlax-ldata-list \"TDICT\"))", "((\"k\" . 1) (\"kB\" . 2) (\"z\" . \"s\"))"),
+            ("(list (vlax-ldata-delete \"tdict\" \"Z\") (vlax-ldata-delete \"tdict\" \"Z\"))", "(T nil)"),
+        ];
+        for (expr, want) in cases {
+            host.outputs.clear();
+            assert!(plugin.dispatch(&mut host, expr), "{expr}");
+            assert_eq!(host.outputs.last().map(|s| s.as_str()), Some(want), "{expr}");
+        }
+    }
+
+    #[test]
+    fn view_variables_come_from_the_host_view() {
+        use ocs_plugin_api::host::HostSettingValue::{Number, Text};
+        let mut host = MockHost::new();
+        let plugin = OpenCadLispPlugin;
+        host.sysvars.insert("VIEWSIZE".into(), Number(50.0));
+        host.sysvars.insert("VIEWCTR".into(), Text("10,20,0".into()));
+        host.sysvars.insert("SCREENSIZE".into(), Text("1000,500".into()));
+        let cases = [
+            ("(getvar \"VIEWSIZE\")", "50.0"),
+            ("(getvar \"VIEWCTR\")", "(10.0 20.0 0.0)"),
+            // Points in the plane are two numbers.
+            ("(getvar \"SCREENSIZE\")", "(1000.0 500.0)"),
+            ("(/ (getvar 'VIEWSIZE) (cadr (getvar 'SCREENSIZE)))", "0.1"),
+            ("(length (getvar \"LIMMAX\"))", "2"),
+            // Read-only.
+            ("(vl-catch-all-error-p (vl-catch-all-apply 'setvar '(\"SCREENSIZE\" (10 10))))", "T"),
+            ("(vl-catch-all-error-p (vl-catch-all-apply 'setvar '(\"VIEWSIZE\" 10.0)))", "T"),
+            ("(vl-catch-all-error-p (vl-catch-all-apply 'setvar '(\"VIEWCTR\" (1.0 1.0 0.0))))", "T"),
+            ("(type (getvar \"LOCALROOTPREFIX\"))", "STR"),
+            ("(type (getvar \"MYDOCUMENTSPREFIX\"))", "STR"),
+            ("(vl-catch-all-error-p (vl-catch-all-apply 'setvar '(\"LOCALROOTPREFIX\" \"x\")))", "T"),
+        ];
+        for (expr, want) in cases {
+            host.outputs.clear();
+            assert!(plugin.dispatch(&mut host, expr), "{expr}");
+            assert_eq!(host.outputs.last().map(|s| s.as_str()), Some(want), "{expr}");
+        }
+    }
+
+    #[test]
     fn entmake_layer_creates_a_layer_record() {
         let _serial = HOST_ERRORS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut host = MockHost::new();
@@ -510,6 +888,68 @@ mod tests {
         assert!(layer.flags.locked, "70 bit 4 = locked");
         assert!(layer.flags.off, "negative 62 = off");
         assert_eq!(layer.color, ocs_plugin_api::host::codec::types::Color::Index(3));
+    }
+
+    #[test]
+    fn table_records_change_through_entmod_and_skip_internal_entries() {
+        let _serial = HOST_ERRORS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut host = MockHost::new();
+        let plugin = OpenCadLispPlugin;
+        let show = |host: &mut MockHost, expr: &str| {
+            host.outputs.clear();
+            host.errors.clear();
+            assert!(plugin.dispatch(host, &format!("(princ {expr})")), "{expr}");
+            host.outputs.first().cloned().unwrap_or_default()
+        };
+        assert!(plugin.dispatch(
+            &mut host,
+            r#"(entmake '((0 . "LAYER") (100 . "AcDbSymbolTableRecord") (100 . "AcDbLayerTableRecord") (2 . "TbA") (70 . 0) (62 . 3) (6 . "Continuous")))"#
+        ));
+
+        // Colour through entmod, then a rename that keeps the ename.
+        assert!(plugin.dispatch(&mut host, r#"(setq e (tblobjname "LAYER" "TbA"))"#));
+        show(&mut host, r#"(entmod (subst '(62 . 5) (assoc 62 (entget e)) (entget e)))"#);
+        assert!(host.errors.is_empty(), "{:?}", host.errors);
+        assert_eq!(
+            host.doc.layers.get("TbA").map(|l| l.color),
+            Some(ocs_plugin_api::host::codec::types::Color::Index(5))
+        );
+        show(&mut host, r#"(entmod (subst '(2 . "TbB") (assoc 2 (entget e)) (entget e)))"#);
+        assert!(host.doc.layers.get("TbB").is_some(), "renamed: {:?}", host.errors);
+        assert_eq!(show(&mut host, r#"(cdr (assoc 2 (entget e)))"#), "TbB");
+        assert_eq!(show(&mut host, r#"(equal e (tblobjname "LAYER" "TbB"))"#), "T");
+
+        // The record lists the real handle and the record classes.
+        let groups = show(&mut host, r#"(mapcar 'car (entget e))"#);
+        assert!(groups.starts_with("(-1 0 5 100 100 2 70"), "{groups}");
+
+        // Text style oblique angle through entmod.
+        assert!(plugin.dispatch(&mut host, r#"(setq s (tblobjname "STYLE" "Standard"))"#));
+        show(&mut host, r#"(entmod (subst (cons 50 0.25) (assoc 50 (entget s)) (entget s)))"#);
+        assert_eq!(show(&mut host, r#"(cdr (assoc 50 (tblsearch "STYLE" "Standard")))"#), "0.25");
+
+        // A list without the name, or renaming layer 0, gives nil.
+        assert_eq!(show(&mut host, r#"(entmod (list (cons -1 s) '(0 . "STYLE") '(40 . 3.0)))"#), "nil");
+        assert_eq!(
+            show(&mut host, r#"(progn (setq z (entget (tblobjname "LAYER" "0"))) (entmod (subst '(2 . "Zero") (assoc 2 z) z)))"#),
+            "nil"
+        );
+
+        // Layout blocks and ByBlock/ByLayer are not listed; tblobjname finds them.
+        assert_eq!(show(&mut host, r#"(tblsearch "BLOCK" "*Model_Space")"#), "nil");
+        assert_eq!(show(&mut host, r#"(type (tblobjname "BLOCK" "*Model_Space"))"#), "ENAME");
+        assert_eq!(
+            show(&mut host, r#"(progn (setq l nil r (tblnext "LTYPE" T)) (while r (setq l (cons (cdr (assoc 2 r)) l) r (tblnext "LTYPE"))) (vl-position "ByLayer" l))"#),
+            "nil"
+        );
+
+        // An unknown table is an error with the arguments.
+        show(&mut host, r#"(tblnext "NOSUCHTABLE" T)"#);
+        assert!(
+            host.errors.iter().any(|e| e.contains("invalid table function argument(s): \"NOSUCHTABLE\" T")),
+            "{:?}",
+            host.errors
+        );
     }
 
     #[test]
@@ -609,6 +1049,154 @@ mod tests {
               (vlax-for lt lts (if (= (strcase (vla-get-Name lt)) "CONTINUOUS") (setq n (1+ n))))
               (list n (= (type (vla-get-Description (vla-Item lts "Continuous"))) 'STR)))"#, "(1 T)");
         assert!(!run(&mut host, "(vla-Item lts \"NoSuchLinetype\")").1.is_empty());
+    }
+
+    #[test]
+    fn layout_copied_with_add_copyfrom_and_copyobjects() {
+        use ocs_plugin_api::host::document::objects::ObjectType;
+        use ocs_plugin_api::host::codec::entities::{Line, Viewport};
+        let _serial = HOST_ERRORS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut host = MockHost::new();
+        let plugin = OpenCadLispPlugin;
+        let first = host
+            .doc
+            .objects
+            .values_mut()
+            .find_map(|o| match o {
+                ObjectType::Layout(l) if l.name != "Model" => {
+                    (l.paper_width, l.paper_height, l.plot_rotation) = (420.0, 297.0, 1);
+                    (l.plot_scale_numerator, l.plot_scale_denominator) = (1.0, 50.0);
+                    Some(l.name.clone())
+                }
+                _ => None,
+            })
+            .expect("a paper layout");
+        let mut line = Line::default();
+        line.end.x = 10.0;
+        line.common.layer = "0".into();
+        host.doc.add_entity_to_layout(EntityType::Line(line), &first).expect("line on the sheet");
+        let mut viewport = Viewport::new();
+        viewport.id = 2;
+        host.doc.add_entity_to_layout(EntityType::Viewport(Box::new(viewport)), &first).expect("viewport");
+
+        let run = |host: &mut MockHost, code: &str| {
+            host.errors.clear();
+            host.outputs.clear();
+            plugin.dispatch(host, code);
+            (host.outputs.last().cloned().unwrap_or_default(), host.errors.join(" "))
+        };
+        // As a tab-copy routine does it: a new layout, the page setup, then every object.
+        let (out, errors) = run(&mut host, &format!(r#"(progn
+              (entmake '((0 . "LINE") (10 0.0 0.0 0.0) (11 1.0 0.0 0.0)))
+              (setq doc (vla-get-Document (vlax-ename->vla-object (entlast)))
+                    lays (vla-get-Layouts doc) old (vla-Item lays "{first}")
+                    new (vla-Add lays "{first} (2)") objs nil)
+              (vla-CopyFrom new old)
+              (vlax-for o (vla-get-Block old) (setq objs (cons o objs)))
+              (vla-CopyObjects doc
+                (vlax-make-variant (vlax-safearray-fill
+                  (vlax-make-safearray vlax-vbObject (cons 0 (1- (length objs)))) (reverse objs)))
+                (vla-get-Block new))
+              (setq names nil)
+              (vlax-for o (vla-get-Block new) (setq names (cons (vla-get-ObjectName o) names)))
+              (list (vla-get-Count (vla-get-Block old)) (reverse names)))"#));
+        assert!(errors.is_empty(), "{errors}");
+        let copied = format!("{first} (2)");
+        let layouts: Vec<_> = host
+            .doc
+            .objects
+            .values()
+            .filter_map(|o| match o {
+                ObjectType::Layout(l) => Some(l.clone()),
+                _ => None,
+            })
+            .collect();
+        let new = layouts.iter().find(|l| l.name == copied).expect("the new layout");
+        assert_eq!(
+            (new.paper_width, new.paper_height, new.plot_rotation, new.plot_scale_denominator),
+            (420.0, 297.0, 1, 50.0)
+        );
+        let owned = |kind: fn(&EntityType) -> bool| {
+            host.doc
+                .entities()
+                .filter(|e| e.common().owner_handle == new.block_record && kind(e))
+                .count()
+        };
+        assert_eq!(owned(|e| matches!(e, EntityType::Line(_))), 1, "{out}");
+        let ids: Vec<i16> = host
+            .doc
+            .entities()
+            .filter_map(|e| match e {
+                EntityType::Viewport(v) if v.common.owner_handle == new.block_record => Some(v.id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids.iter().filter(|id| **id == 1).count(), 1, "one sheet viewport: {ids:?}");
+        assert!(ids.contains(&2), "{ids:?}");
+
+        // Only into model space or a layout, and only a layout's page setup.
+        assert!(!run(&mut host, r#"(vla-Add lays "Model")"#).1.is_empty());
+        assert!(!run(&mut host, "(vla-CopyFrom new (vla-Item lays \"Model\"))").1.is_empty());
+        assert_eq!(
+            run(&mut host, "(list (vlax-method-applicable-p lays 'Add) (vlax-method-applicable-p new 'CopyFrom) (vlax-method-applicable-p doc 'CopyObjects))").0,
+            "(T T T)"
+        );
+    }
+
+    #[test]
+    fn groups_added_filled_and_read_through_activex() {
+        let _serial = HOST_ERRORS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut host = MockHost::new();
+        let plugin = OpenCadLispPlugin;
+        let run = |host: &mut MockHost, code: &str| {
+            host.errors.clear();
+            host.outputs.clear();
+            plugin.dispatch(host, code);
+            (host.outputs.last().cloned().unwrap_or_default(), host.errors.join(" "))
+        };
+        // As a routine groups what it drew: a free name, an empty group, then the objects.
+        let (out, errors) = run(&mut host, r#"(progn
+              (entmake '((0 . "LINE") (10 0.0 0.0 0.0) (11 1.0 0.0 0.0)))
+              (setq e1 (entlast))
+              (entmake '((0 . "LINE") (10 0.0 1.0 0.0) (11 1.0 1.0 0.0)))
+              (setq e2 (entlast)
+                    doc (vla-get-Document (vlax-ename->vla-object e1))
+                    groups (vla-get-Groups doc) n 1)
+              (while (not (vl-catch-all-error-p
+                            (vl-catch-all-apply 'vla-Item (list groups (strcat "ROW-" (itoa n))))))
+                (setq n (1+ n)))
+              (setq grp (vla-Add groups (strcat "ROW-" (itoa n))))
+              (vla-AppendItems grp
+                (vlax-make-variant (vlax-safearray-fill
+                  (vlax-make-safearray vlax-vbObject '(0 . 1))
+                  (mapcar 'vlax-ename->vla-object (list e1 e2)))))
+              (vla-AppendItems grp (list (vlax-ename->vla-object e1)))
+              (setq names nil)
+              (vlax-for o grp (setq names (cons (vla-get-ObjectName o) names)))
+              (list (vla-get-Name grp) (vla-get-Count grp) (vla-get-Count groups)
+                    (vla-get-ObjectName (vla-Item groups 0)) names
+                    (equal (vla-Item grp 1) (vlax-ename->vla-object e2))))"#);
+        assert!(errors.is_empty(), "{errors}");
+        assert_eq!(out, r#"("ROW-1" 2 1 "IAcadGroup" ("AcDbLine" "AcDbLine") T)"#);
+
+        assert!(!run(&mut host, r#"(vla-Add groups "row-1")"#).1.is_empty(), "taken");
+        assert!(!run(&mut host, r#"(vla-Item groups "Nope")"#).1.is_empty());
+        assert_eq!(
+            run(&mut host, "(list (vlax-method-applicable-p groups 'Add) (vlax-method-applicable-p grp 'AppendItems) (vlax-method-applicable-p doc 'SaveAs))").0,
+            "(T T T)"
+        );
+        let (_, errors) = run(&mut host, r#"(vla-SaveAs doc "C:/Jobs/A.rev2.dwg")"#);
+        assert!(errors.is_empty(), "{errors}");
+        assert_eq!(host.commands.last().map(String::as_str), Some("SAVEAS C:/Jobs/A.rev2.dwg"));
+
+        // Take one out, refuse one that is not in it, then delete the group.
+        let (out, _) = run(&mut host, r#"(list
+              (progn (vla-RemoveItems grp (list (vlax-ename->vla-object e1))) (vla-get-Count grp))
+              (vl-catch-all-error-p (vl-catch-all-apply 'vla-RemoveItems (list grp (list (vlax-ename->vla-object e1)))))
+              (vla-get-Count grp)
+              (vlax-method-applicable-p grp 'RemoveItems)
+              (progn (vla-Delete grp) (vla-get-Count groups)))"#);
+        assert_eq!(out, "(1 T 1 T 0)");
     }
 
     #[test]
@@ -979,15 +1567,15 @@ mod tests {
         assert!(rust_lisp::eval_lisp_expr(
             "(progn \
                (setq _r (namedobjdict)) \
-               (setq _d (entmakex '((0 . \"DICTIONARY\") (100 . \"AcDbDictionary\")))) \
-               (dictadd _r \"OCS_TEST_DICT\" _d) \
+               (setq _i16d (entmakex '((0 . \"DICTIONARY\") (100 . \"AcDbDictionary\")))) \
+               (dictadd _r \"OCS_TEST_DICT\" _i16d) \
                (setq _x1 (entmakex '((0 . \"XRECORD\") (100 . \"AcDbXrecord\") (1 . \"One\") (40 . 10.0)))) \
                (setq _x2 (entmakex '((0 . \"XRECORD\") (100 . \"AcDbXrecord\") (1 . \"Two\") (40 . 20.0)))) \
-               (dictadd _d \"K1\" _x1) \
-               (dictadd _d \"K2\" _x2) \
-               (setq _e1 (dictsearch _d \"k1\" T)) \
+               (dictadd _i16d \"K1\" _x1) \
+               (dictadd _i16d \"K2\" _x2) \
+               (setq _e1 (dictsearch _i16d \"k1\" T)) \
                (entmod (subst '(1 . \"OneMod\") (assoc 1 _e1) _e1)) \
-               (strcat (cdr (assoc 1 (dictsearch _d \"K1\"))) \"|\" (cdr (assoc 1 (dictnext _d)))))",
+               (strcat (cdr (assoc 1 (dictsearch _i16d \"K1\"))) \"|\" (cdr (assoc 1 (dictnext _i16d)))))",
             &mut host
         ));
         assert_eq!(host.outputs.last().unwrap().trim(), "\"OneMod|Two\"");
@@ -1019,9 +1607,9 @@ mod tests {
         assert!(rust_lisp::eval_lisp_expr(
             "(progn \
                (entmake '((0 . \"LINE\") (10 0.0 0.0 0.0) (11 10.0 0.0 0.0))) \
-               (list (dictrename _d \"K2\" \"K2_REN\") \
-                     (not (null (dictremove _d \"K2_REN\"))) \
-                     (dictsearch _d \"K2_REN\") \
+               (list (dictrename _i16d \"K2\" \"K2_REN\") \
+                     (not (null (dictremove _i16d \"K2_REN\"))) \
+                     (dictsearch _i16d \"K2_REN\") \
                      (osnap '(4.8 1.0 0.0) \"MID\") \
                      (cvunit 1.0 \"inch\" \"mm\")))",
             &mut host
@@ -1030,6 +1618,132 @@ mod tests {
             host.outputs.last().unwrap().trim(),
             "(\"K2_REN\" T nil (5.0 0.0 0.0) 25.4)"
         );
+    }
+
+    #[test]
+    fn test_lisp_bulk_entmod_entdel_uses_v45_batching() {
+        let mut host = MockHost::new();
+
+        // 1. Create 30 lines directly
+        assert!(rust_lisp::eval_lisp_expr(
+            "(progn \
+               (setq _ents nil _i 0) \
+               (while (< _i 30) \
+                 (setq _e (entmakex (list '(0 . \"LINE\") '(8 . \"0\") \
+                                          (list 10 (float _i) 0.0 0.0) \
+                                          (list 11 (float _i) 10.0 0.0)))) \
+                 (setq _ents (cons _e _ents)) \
+                 (setq _i (1+ _i))) \
+               (length _ents))",
+            &mut host
+        ));
+        assert_eq!(host.outputs.last().unwrap().trim(), "30");
+        assert_eq!(host.doc.entities().count(), 30);
+
+        // 2. Bulk entmod across all 30 lines -> mid-batch entget sees edits,
+        //    commits in 1 update_entities batch (0 single update_entity calls)
+        host.batch_calls.clear();
+        host.outputs.clear();
+        assert!(rust_lisp::eval_lisp_expr(
+            "(progn \
+               (setq _sum 0.0) \
+               (foreach _e _ents \
+                 (setq _d (entget _e)) \
+                 (setq _p (cdr (assoc 10 _d))) \
+                 (entmod (subst (list 10 (+ (car _p) 5.0) (cadr _p) 0.0) (assoc 10 _d) _d)) \
+                 (setq _sum (+ _sum (car (cdr (assoc 10 (entget _e))))))) \
+               (fix (+ _sum 0.5)))",
+            &mut host
+        ));
+        // Sum of (i + 5) for i = 0..29 = 435 + 150 = 585
+        assert_eq!(host.outputs.last().unwrap().trim(), "585");
+        assert!(
+            host.batch_calls.iter().any(|c| c == "update_entities:30"),
+            "expected 30 entmods to flush in one update_entities batch: {:?}",
+            host.batch_calls
+        );
+        assert_eq!(
+            host.batch_calls.iter().filter(|c| c.as_str() == "update_entity").count(),
+            0
+        );
+
+        // 3. Bulk entdel across all 30 lines -> mid-batch entget sees deletion,
+        //    commits in 1 remove_entities batch (0 single remove_entity calls)
+        host.batch_calls.clear();
+        host.outputs.clear();
+        assert!(rust_lisp::eval_lisp_expr(
+            "(progn \
+               (foreach _e _ents (entdel _e)) \
+               (vl-catch-all-error-p (vl-catch-all-apply 'entget (list (car _ents)))))",
+            &mut host
+        ));
+        assert_eq!(host.outputs.last().unwrap().trim(), "T");
+        assert_eq!(host.doc.entities().count(), 0);
+        assert!(
+            host.batch_calls.iter().any(|c| c == "remove_entities:30"),
+            "expected 30 entdels to flush in one remove_entities batch: {:?}",
+            host.batch_calls
+        );
+        assert_eq!(
+            host.batch_calls.iter().filter(|c| c.as_str() == "remove_entity").count(),
+            0
+        );
+    }
+
+    #[test]
+    fn test_lisp_write_batch_flushes_before_command_and_enforces_locked_layer_move() {
+        let mut host = MockHost::new();
+        host.add_layer(ocs_plugin_api::host::LayerConfig {
+            name: "LOCKED_L".to_string(),
+            locked: Some(true),
+            ..Default::default()
+        });
+
+        // 1. Create a line, entmod it, and immediately invoke (command ...):
+        //    update_entities must flush BEFORE execute_command runs.
+        assert!(rust_lisp::eval_lisp_expr(
+            "(progn \
+               (setq _wbe (entmakex '((0 . \"LINE\") (8 . \"0\") (10 0.0 0.0 0.0) (11 10.0 0.0 0.0)))) \
+               (setq _wbd (entget _wbe)) \
+               (entmod (subst '(10 5.0 0.0 0.0) (assoc 10 _wbd) _wbd)) \
+               (command \"_.ZOOM\" \"_E\") \
+               T)",
+            &mut host
+        ));
+        let upd_pos = host
+            .batch_calls
+            .iter()
+            .position(|c| c == "update_entities:1")
+            .expect("buffered entmod should flush before (command ...)");
+        let cmd_pos = host
+            .batch_calls
+            .iter()
+            .position(|c| c.starts_with("execute_command:"))
+            .expect("command should dispatch to host");
+        assert!(
+            upd_pos < cmd_pos,
+            "update_entities must flush before execute_command: {:?}",
+            host.batch_calls
+        );
+
+        // 2. Moving an entity onto a locked layer via entmod must commit directly
+        //    so a subsequent entmod and entdel in the same turn are refused.
+        host.outputs.clear();
+        assert!(
+            rust_lisp::eval_lisp_expr(
+                "(progn \
+                   (setq _wbd (entget _wbe)) \
+                   (entmod (subst '(8 . \"LOCKED_L\") (assoc 8 _wbd) _wbd)) \
+                   (entmod (append (entget _wbe) '((62 . 1)))) \
+                   (entdel _wbe) \
+                   (list (cdr (assoc 8 (entget _wbe))) (cdr (assoc 62 (entget _wbe)))))",
+                &mut host
+            ),
+            "eval failed: {:?}",
+            host.errors
+        );
+        assert_eq!(host.doc.entities().count(), 1, "entity on locked layer must not be deleted");
+        assert_eq!(host.outputs.last().unwrap().trim(), "(\"LOCKED_L\" nil)");
     }
 }
 

@@ -8,6 +8,9 @@ use crate::bridge::{CadBridge, DxfValue};
 use crate::dxf::{dxf_to_lisp, lisp_to_dxf};
 
 fn parse_point(val: &Value) -> Option<[f64; 3]> {
+    if matches!(val, Value::Variant(_) | Value::SafeArray(_)) {
+        return parse_point(&crate::variants::com_plain(val));
+    }
     let coords = val.to_vec()?;
     if (coords.len() == 2 || coords.len() == 3)
         && coords.iter().all(|c| matches!(c, Value::Int(_) | Value::Real(_)))
@@ -192,8 +195,11 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
         }
         let records = lisp_to_dxf(&args[0])?;
         let mut br = b.lock().unwrap();
-        br.ent_mod(&records).map_err(LispError::Cad)?;
-        Ok(args[0].clone())
+        match br.ent_mod(&records) {
+            Err(e) if e == crate::bridge::ENTMOD_REFUSED => Ok(Value::Nil),
+            Err(e) => Err(LispError::Cad(e)),
+            Ok(()) => Ok(args[0].clone()),
+        }
     });
 
     let b = bridge.clone();
@@ -203,7 +209,10 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
         }
         let records = lisp_to_dxf(&args[0])?;
         let mut br = b.lock().unwrap();
-        br.ent_make(&records).map_err(LispError::Cad)?;
+        // As in the reference, a list that makes no entity gives nil, not an error.
+        if br.ent_make(&records).is_err() {
+            return Ok(Value::Nil);
+        }
         if let Some(name) = br.take_made_block_name() {
             return Ok(Value::Str(name));
         }
@@ -217,8 +226,10 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
         }
         let records = lisp_to_dxf(&args[0])?;
         let mut br = b.lock().unwrap();
-        let handle = br.ent_make(&records).map_err(LispError::Cad)?;
-        Ok(Value::Ename(handle))
+        Ok(match br.ent_make(&records) {
+            Ok(handle) => Value::Ename(handle),
+            Err(_) => Value::Nil,
+        })
     });
 
     let b = bridge.clone();
@@ -395,6 +406,22 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
         run_ent_sel(&b, prompt)
     });
 
+    /// The nine symbol tables `tblsearch` and `tblnext` read.
+    fn is_symbol_table(name: &str) -> bool {
+        ["LAYER", "LTYPE", "VIEW", "STYLE", "BLOCK", "UCS", "APPID", "DIMSTYLE", "VPORT"]
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(name))
+    }
+    /// The reference's error for a table name it does not know, with the arguments.
+    fn bad_table_args(table: &Value, second: Option<&Value>) -> LispError {
+        let show = |v: &Value| match v {
+            Value::Str(s) => format!("{s:?}"),
+            other => other.to_string(),
+        };
+        let second = second.map_or_else(|| "nil".to_string(), show);
+        LispError::Eval(format!("invalid table function argument(s): {} {second}", show(table)))
+    }
+
     let b = bridge.clone();
     env.def_subr("TBLSEARCH", move |args, _| {
         if args.len() < 2 || args.len() > 3 {
@@ -410,6 +437,9 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
             Value::Sym(s) => s.as_str(),
             other => return Err(LispError::TypeError { expected: "symbol name string", actual: other.to_string() }),
         };
+        if !is_symbol_table(tbl_name) {
+            return Err(bad_table_args(&args[0], args.get(1)));
+        }
         let br = b.lock().unwrap();
         match br.tbl_search(tbl_name, sym_name) {
             Some(records) => Ok(crate::dxf::dxf_to_lisp(&records)),
@@ -427,6 +457,9 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
             Value::Sym(s) => s.as_str(),
             other => return Err(LispError::TypeError { expected: "table name string", actual: other.to_string() }),
         };
+        if !is_symbol_table(tbl_name) {
+            return Err(bad_table_args(&args[0], args.get(1)));
+        }
         let rewind = args.len() == 2 && args[1] != Value::Nil;
         let mut br = b.lock().unwrap();
         match br.tbl_next(tbl_name, rewind) {
@@ -590,10 +623,17 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
             Value::PickSet(h) => *h,
             other => return Err(LispError::TypeError { expected: "pickset", actual: other.to_string() }),
         };
+        // As in the reference, a real index is cut to its whole part, and a
+        // negative one names no entity.
         let idx = match &args[1] {
-            Value::Int(n) => *n.max(&0) as usize,
-            other => return Err(LispError::TypeError { expected: "integer index", actual: other.to_string() }),
+            Value::Int(n) => *n as f64,
+            Value::Real(r) => r.trunc(),
+            other => return Err(LispError::TypeError { expected: "number index", actual: other.to_string() }),
         };
+        if idx < 0.0 {
+            return Ok(Value::Nil);
+        }
+        let idx = idx as usize;
 
         let br = b.lock().unwrap();
         match br.ss_name(ss, idx) {
@@ -652,6 +692,10 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
             other => return Err(LispError::TypeError { expected: "pickset", actual: other.to_string() }),
         };
         let mut br = b.lock().unwrap();
+        // An entity that is not in the set gives nil.
+        if !br.ss_memb(ename, ss) {
+            return Ok(Value::Nil);
+        }
         br.ss_del(ename, ss).map_err(LispError::Cad)?;
         Ok(args[1].clone())
     });
@@ -671,7 +715,8 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
             other => return Err(LispError::TypeError { expected: "pickset", actual: other.to_string() }),
         };
         let br = b.lock().unwrap();
-        if br.ss_memb(ename, ss) { Ok(Value::T) } else { Ok(Value::Nil) }
+        // A member gives back its entity name.
+        if br.ss_memb(ename, ss) { Ok(args[0].clone()) } else { Ok(Value::Nil) }
     });
 
     let b = bridge.clone();
@@ -985,6 +1030,13 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
 
     // ── 5. System Variables ───────────────────────────────────────────────────
 
+    /// Variables whose value is a 2D point: `getvar` gives them as (x y).
+    fn is_2d_var(name: &str) -> bool {
+        ["SCREENSIZE", "LIMMIN", "LIMMAX", "SNAPUNIT", "GRIDUNIT", "SNAPBASE"]
+            .iter()
+            .any(|v| v.eq_ignore_ascii_case(name))
+    }
+
     let b = bridge.clone();
     env.def_subr("GETVAR", move |args, _| {
         if args.len() != 1 {
@@ -1001,6 +1053,7 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
             Ok(DxfValue::Str(s)) => Ok(Value::Str(s)),
             Ok(DxfValue::Int(n)) => Ok(Value::Int(n)),
             Ok(DxfValue::Real(r)) => Ok(Value::Real(r)),
+            Ok(DxfValue::Point(pt)) if is_2d_var(name) => Ok(Value::from_slice(&[Value::Real(pt[0]), Value::Real(pt[1])])),
             Ok(DxfValue::Point(pt)) => Ok(Value::from_slice(&[Value::Real(pt[0]), Value::Real(pt[1]), Value::Real(pt[2])])),
             Ok(DxfValue::Handle(h)) => Ok(Value::Str(format!("{:X}", h))),
             Ok(DxfValue::XData(_)) => Ok(Value::Nil),
@@ -1018,6 +1071,17 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
             Value::Sym(s) => s.as_str(),
             other => return Err(LispError::TypeError { expected: "string or symbol variable name", actual: other.to_string() }),
         };
+        let rejected = || LispError::Eval(format!("{}: \"{}\" {}", crate::bridge::SETVAR_REJECTED, name, args[1]));
+        // No variable takes nil, T or a symbol; these variables hold 2D points.
+        if matches!(args[1], Value::Nil | Value::T | Value::Sym(_)) {
+            return Err(rejected());
+        }
+        let upper = name.to_ascii_uppercase();
+        if matches!(upper.as_str(), "LIMMIN" | "LIMMAX" | "SNAPBASE" | "SNAPUNIT" | "GRIDUNIT")
+            && args[1].to_vec().is_some_and(|c| c.len() != 2)
+        {
+            return Err(rejected());
+        }
 
         let dxf_val = match &args[1] {
             Value::Str(s) => DxfValue::Str(s.clone()),
@@ -1043,7 +1107,8 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
         };
 
         let mut br = b.lock().unwrap();
-        br.set_var(name, dxf_val).map_err(LispError::Cad)?;
+        br.set_var(name, dxf_val)
+            .map_err(|e| if e == crate::bridge::SETVAR_REJECTED { rejected() } else { LispError::Cad(e) })?;
         Ok(args[1].clone())
     });
 
@@ -1119,11 +1184,7 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
             };
             [x, y, z]
         };
-        Ok(Value::from_slice(&[
-            Value::Real(pt[0]),
-            Value::Real(pt[1]),
-            Value::Real(pt[2]),
-        ]))
+        Ok(crate::variants::array_variant(pt.map(Value::Real).to_vec()))
     });
 
     let b = bridge.clone();
@@ -1236,7 +1297,7 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
             Value::Sym(s) => s.as_str(),
             other => return Err(LispError::TypeError { expected: "key string/symbol", actual: other.to_string() }),
         };
-        let val_repr = format!("{}", args[2]);
+        let val_repr = lisp_core::ast::exact_repr(&args[2]);
         let mut br = b.lock().unwrap();
         br.ldata_put(dict, key, &val_repr).map_err(LispError::Cad)?;
         Ok(args[2].clone())
@@ -1244,8 +1305,8 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
 
     let b = bridge.clone();
     env.def_subr("VLAX-LDATA-GET", move |args, _| {
-        if args.len() != 2 {
-            return Err(LispError::WrongArgCount { expected: "2 (dict key)", actual: args.len() });
+        if !(2..=3).contains(&args.len()) {
+            return Err(LispError::WrongArgCount { expected: "2-3 (dict key [default])", actual: args.len() });
         }
         let dict = match &args[0] {
             Value::Str(s) => s.as_str(),
@@ -1260,7 +1321,8 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
         let br = b.lock().unwrap();
         match br.ldata_get(dict, key) {
             Some(s) => Ok(lisp_core::parse_one(&s).unwrap_or(Value::Str(s))),
-            None => Ok(Value::Nil),
+            // A missing key gives the default, when there is one.
+            None => Ok(args.get(2).cloned().unwrap_or(Value::Nil)),
         }
     });
 
@@ -1280,6 +1342,10 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
             other => return Err(LispError::TypeError { expected: "key string/symbol", actual: other.to_string() }),
         };
         let mut br = b.lock().unwrap();
+        // Nothing to delete gives nil.
+        if br.ldata_get(dict, key).is_none() {
+            return Ok(Value::Nil);
+        }
         br.ldata_delete(dict, key).map_err(LispError::Cad)?;
         Ok(Value::T)
     });
@@ -1382,79 +1448,12 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
         })
     });
 
-    // Variants and Safearrays
-    env.def_subr("VLAX-MAKE-VARIANT", move |args, _| {
-        if args.is_empty() || args.len() > 2 {
-            return Err(LispError::WrongArgCount { expected: "1 or 2 (val [type])", actual: args.len() });
-        }
-        Ok(args[0].clone())
-    });
-
-    env.def_subr("VLAX-VARIANT-VALUE", move |args, _| {
-        if args.len() != 1 {
-            return Err(LispError::WrongArgCount { expected: "1 (var)", actual: args.len() });
-        }
-        Ok(args[0].clone())
-    });
-
-    env.def_subr("VLAX-SAFEARRAY->LIST", move |args, _| {
-        if args.len() != 1 {
-            return Err(LispError::WrongArgCount { expected: "1 (safearray)", actual: args.len() });
-        }
-        match &args[0] {
-            Value::Cons(_) | Value::Nil => Ok(args[0].clone()),
-            other => Ok(Value::cons(other.clone(), Value::Nil)),
-        }
-    });
-
-    env.def_subr("VLAX-SAFEARRAY-GET-U-BOUND", move |args, _| {
-        if args.is_empty() || args.len() > 2 {
-            return Err(LispError::WrongArgCount { expected: "1 or 2 (safearray [dim])", actual: args.len() });
-        }
-        match &args[0] {
-            Value::Cons(_) => {
-                let len = args[0].to_vec().map(|v| v.len()).unwrap_or(0);
-                Ok(Value::Int((len as i64).saturating_sub(1)))
-            }
-            Value::Nil => Ok(Value::Int(-1)),
-            _ => Ok(Value::Int(0)),
-        }
-    });
-
-    env.def_subr("VLAX-SAFEARRAY-GET-L-BOUND", move |args, _| {
-        if args.is_empty() || args.len() > 2 {
-            return Err(LispError::WrongArgCount { expected: "1 or 2 (safearray [dim])", actual: args.len() });
-        }
-        Ok(Value::Int(0))
-    });
-
-    env.def_subr("VLAX-MAKE-SAFEARRAY", move |args, _| {
-        if args.len() != 2 {
-            return Err(LispError::WrongArgCount { expected: "2 (type bounds-list)", actual: args.len() });
-        }
-        Ok(Value::Nil)
-    });
-
-    env.def_subr("VLAX-SAFEARRAY-VALUE", move |args, _| {
-        if args.len() != 1 {
-            return Err(LispError::WrongArgCount { expected: "1 (safearray)", actual: args.len() });
-        }
-        Ok(args[0].clone())
-    });
-
-    env.def_subr("VLAX-SAFEARRAY-FILL", move |args, _| {
-        if args.len() != 2 {
-            return Err(LispError::WrongArgCount {
-                expected: "2 (safearray val-list)",
-                actual: args.len(),
-            });
-        }
-        Ok(args[1].clone())
-    });
+    crate::variants::register(env);
 
     // Standard ActiveX boolean & variant-type constants
     env.set_local(lisp_core::Symbol::new(":VLAX-TRUE"), Value::Sym(lisp_core::Symbol::new(":VLAX-TRUE")));
     env.set_local(lisp_core::Symbol::new(":VLAX-FALSE"), Value::Sym(lisp_core::Symbol::new(":VLAX-FALSE")));
+    env.set_local(lisp_core::Symbol::new(":VLAX-NULL"), Value::Sym(lisp_core::Symbol::new(":VLAX-NULL")));
     env.set_local(lisp_core::Symbol::new("VLAX-TRUE"), Value::Sym(lisp_core::Symbol::new(":VLAX-TRUE")));
     env.set_local(lisp_core::Symbol::new("VLAX-FALSE"), Value::Sym(lisp_core::Symbol::new(":VLAX-FALSE")));
     env.set_local(lisp_core::Symbol::new("VLAX-VBEMPTY"), Value::Int(0));
@@ -1489,10 +1488,85 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
                 "ACATTACHMENTPOINTBOTTOMCENTER", "ACATTACHMENTPOINTBOTTOMRIGHT",
             ][..],
         ),
+        (
+            0,
+            &["ACNONECONTENT", "ACBLOCKCONTENT", "ACMTEXTCONTENT", "ACTOLERANCECONTENT"][..],
+        ),
+        (
+            0,
+            &[
+                "ACHATCHPATTERNTYPEUSERDEFINED",
+                "ACHATCHPATTERNTYPEPREDEFINED",
+                "ACHATCHPATTERNTYPECUSTOMDEFINED",
+            ][..],
+        ),
+        (
+            0,
+            &[
+                "ACHATCHSTYLENORMAL",
+                "ACHATCHSTYLEOUTER",
+                "ACHATCHSTYLEIGNORE",
+            ][..],
+        ),
+        (0, &["ACHATCHOBJECT", "ACGRADIENTOBJECT"][..]),
     ] {
         for (n, name) in (first..).zip(names) {
             env.set_local(lisp_core::Symbol::new(name), Value::Int(n));
         }
+    }
+    // More ActiveX enum values, as the reference defines them.
+    for (name, n) in [
+            ("ACBYBLOCK", 0), ("ACRED", 1), ("ACYELLOW", 2), ("ACGREEN", 3), ("ACCYAN", 4),
+            ("ACBLUE", 5), ("ACMAGENTA", 6), ("ACWHITE", 7), ("ACBYLAYER", 256), ("ACTRUE", 1),
+            ("ACFALSE", 0), ("ACMODELSPACE", 1), ("ACPAPERSPACE", 0), ("ACACTIVEVIEWPORT", 0),
+            ("ACALLVIEWPORTS", 1), ("ACEXTENDNONE", 0), ("ACEXTENDTHISENTITY", 1),
+            ("ACEXTENDOTHERENTITY", 2), ("ACEXTENDBOTH", 3), ("ACSELECTIONSETWINDOW", 0),
+            ("ACSELECTIONSETCROSSING", 1), ("ACSELECTIONSETFENCE", 2),
+            ("ACSELECTIONSETPREVIOUS", 3), ("ACSELECTIONSETLAST", 4), ("ACSELECTIONSETALL", 5),
+            ("ACSELECTIONSETWINDOWPOLYGON", 6), ("ACSELECTIONSETCROSSINGPOLYGON", 7),
+            ("ACLNWTBYLAYER", -1), ("ACLNWTBYBLOCK", -2), ("ACLNWTBYLWDEFAULT", -3),
+            ("ACLNWT000", 0), ("ACLNWT005", 5), ("ACLNWT009", 9), ("ACLNWT013", 13),
+            ("ACLNWT015", 15), ("ACLNWT018", 18), ("ACLNWT020", 20), ("ACLNWT025", 25),
+            ("ACLNWT030", 30), ("ACLNWT035", 35), ("ACLNWT040", 40), ("ACLNWT050", 50),
+            ("ACLNWT053", 53), ("ACLNWT060", 60), ("ACLNWT070", 70), ("ACLNWT080", 80),
+            ("ACLNWT090", 90), ("ACLNWT100", 100), ("ACLNWT106", 106), ("ACLNWT120", 120),
+            ("ACLNWT140", 140), ("ACLNWT158", 158), ("ACLNWT200", 200), ("ACLNWT211", 211),
+            ("ACATTRIBUTEMODENORMAL", 0), ("ACATTRIBUTEMODEINVISIBLE", 1),
+            ("ACATTRIBUTEMODECONSTANT", 2), ("ACATTRIBUTEMODEVERIFY", 4),
+            ("ACATTRIBUTEMODEPRESET", 8), ("ACATTRIBUTEMODELOCKPOSITION", 16),
+            ("ACATTRIBUTEMODEMULTIPLELINE", 32), ("ACHORIZONTALALIGNMENTLEFT", 0),
+            ("ACHORIZONTALALIGNMENTCENTER", 1), ("ACHORIZONTALALIGNMENTRIGHT", 2),
+            ("ACHORIZONTALALIGNMENTALIGNED", 3), ("ACHORIZONTALALIGNMENTMIDDLE", 4),
+            ("ACHORIZONTALALIGNMENTFIT", 5), ("ACVERTICALALIGNMENTBASELINE", 0),
+            ("ACVERTICALALIGNMENTBOTTOM", 1), ("ACVERTICALALIGNMENTMIDDLE", 2),
+            ("ACVERTICALALIGNMENTTOP", 3), ("ACTOPTOBOTTOM", 3), ("ACBOTTOMTOTOP", 4),
+            ("ACLEFTTORIGHT", 1), ("ACRIGHTTOLEFT", 2), ("ACBYSTYLE", 5), ("ACCENTERNONE", 2),
+            ("ACCENTERMARK", 0), ("ACCENTERLINE", 1), ("ACARROWDEFAULT", 0),
+            ("ACARROWCLOSEDBLANK", 1), ("ACARROWCLOSED", 2), ("ACARROWDOT", 3),
+            ("ACARROWARCHTICK", 4), ("ACARROWOBLIQUE", 5), ("ACARROWOPEN", 6), ("ACARROWORIGIN", 7),
+            ("ACARROWORIGIN2", 8), ("ACARROWOPEN90", 9), ("ACARROWOPEN30", 10),
+            ("ACARROWDOTSMALL", 11), ("ACARROWDOTBLANK", 12), ("ACARROWSMALL", 13),
+            ("ACARROWBOXBLANK", 14), ("ACARROWBOXFILLED", 15), ("ACARROWDATUMBLANK", 16),
+            ("ACARROWDATUMFILLED", 17), ("ACARROWINTEGRAL", 18), ("ACARROWNONE", 19),
+            ("ACARROWUSERDEFINED", 20), ("ACDIMLSCIENTIFIC", 1), ("ACDIMLDECIMAL", 2),
+            ("ACDIMLENGINEERING", 3), ("ACDIMLARCHITECTURAL", 4), ("ACDIMLFRACTIONAL", 5),
+            ("ACDIMLWINDOWSDESKTOP", 6), ("ACDEGREES", 0), ("ACDEGREEMINUTESECONDS", 1),
+            ("ACGRADS", 2), ("ACRADIANS", 3), ("ACSIMPLEMESH", 0), ("ACQUADSURFACEMESH", 5),
+            ("ACCUBICSURFACEMESH", 6), ("ACBEZIERSURFACEMESH", 8), ("ACSIMPLEPOLY", 0),
+            ("ACFITCURVEPOLY", 1), ("ACQUADSPLINEPOLY", 2), ("ACCUBICSPLINEPOLY", 3),
+            ("ACNATIVE", 64), ("ACTABLETOPTOBOTTOM", 0), ("ACTABLEBOTTOMTOTOP", 1),
+            ("ACTITLEROW", 2), ("ACHEADERROW", 4), ("ACDATAROW", 1), ("ACTABLESELECTWINDOW", 1),
+            ("ACTABLESELECTCROSSING", 2), ("ACMIDDLECENTER", 5), ("ACTOPLEFT", 1),
+            ("ACBOTTOMRIGHT", 9), ("ACMIDDLELEFT", 4), ("ACPREFERENCECLASSIC", 0),
+            ("ACPREFERENCECUSTOM", 1), ("ACNORM", 1), ("ACDISPLAY", 0), ("ACEXTENTS", 1),
+            ("ACLIMITS", 2), ("ACVIEW", 3), ("ACWINDOW", 4), ("ACLAYOUT", 5), ("ACON", 1),
+            ("ACOFF", 0), ("ACTRUECOLOR", 0), ("ACCOLORMETHODBYLAYER", 192),
+            ("ACCOLORMETHODBYBLOCK", 193), ("ACCOLORMETHODBYRGB", 194), ("ACCOLORMETHODBYACI", 195),
+            ("ACCOLORMETHODFOREGROUND", 197), ("ACPOLYLINELIGHT", 24), ("ACOPQMONOCHROME", 0),
+            ("ACKEYBOARDRUNNINGOBJSNAP", 0), ("ACZOOMSCALEDABSOLUTE", 0),
+            ("ACZOOMSCALEDRELATIVE", 1), ("ACZOOMSCALEDRELATIVEPSPACE", 2),
+    ] {
+        env.set_local(lisp_core::Symbol::new(name), Value::Int(n));
     }
 
     // Explicitly bind standard VLA-* / VLA-GET-* / VLA-PUT-* subrs so `(type vla-mirror)`,
@@ -1508,6 +1582,8 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
         ("DESCRIPTION", "VLA-GET-DESCRIPTION", "VLA-PUT-DESCRIPTION"),
         ("LINEWEIGHT", "VLA-GET-LINEWEIGHT", "VLA-PUT-LINEWEIGHT"),
         ("TABORDER", "VLA-GET-TABORDER", "VLA-PUT-TABORDER"),
+        ("BLOCK", "VLA-GET-BLOCK", "VLA-PUT-BLOCK"),
+        ("GROUPS", "VLA-GET-GROUPS", "VLA-PUT-GROUPS"),
         ("MODELTYPE", "VLA-GET-MODELTYPE", "VLA-PUT-MODELTYPE"),
         ("UTILITY", "VLA-GET-UTILITY", "VLA-PUT-UTILITY"),
         ("APPLICATION", "VLA-GET-APPLICATION", "VLA-PUT-APPLICATION"),
@@ -1524,6 +1600,10 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
         ("COLOR", "VLA-GET-COLOR", "VLA-PUT-COLOR"),
         ("LINETYPE", "VLA-GET-LINETYPE", "VLA-PUT-LINETYPE"),
         ("TEXTSTRING", "VLA-GET-TEXTSTRING", "VLA-PUT-TEXTSTRING"),
+        ("CONTENTTYPE", "VLA-GET-CONTENTTYPE", "VLA-PUT-CONTENTTYPE"),
+        ("CONTENTBLOCKNAME", "VLA-GET-CONTENTBLOCKNAME", "VLA-PUT-CONTENTBLOCKNAME"),
+        ("OBJECTID", "VLA-GET-OBJECTID", "VLA-PUT-OBJECTID"),
+        ("OBJECTID32", "VLA-GET-OBJECTID32", "VLA-PUT-OBJECTID32"),
         ("HEIGHT", "VLA-GET-HEIGHT", "VLA-PUT-HEIGHT"),
         ("ROTATION", "VLA-GET-ROTATION", "VLA-PUT-ROTATION"),
         ("STYLENAME", "VLA-GET-STYLENAME", "VLA-PUT-STYLENAME"),
@@ -1622,6 +1702,14 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
         ("REGEN", "VLA-REGEN"),
         ("ITEM", "VLA-ITEM"),
         ("ADD", "VLA-ADD"),
+        ("GETBLOCKATTRIBUTEVALUE", "VLA-GETBLOCKATTRIBUTEVALUE"),
+        ("GETBLOCKATTRIBUTEVALUE32", "VLA-GETBLOCKATTRIBUTEVALUE32"),
+        ("SETBLOCKATTRIBUTEVALUE", "VLA-SETBLOCKATTRIBUTEVALUE"),
+        ("SETBLOCKATTRIBUTEVALUE32", "VLA-SETBLOCKATTRIBUTEVALUE32"),
+        ("COPYFROM", "VLA-COPYFROM"),
+        ("COPYOBJECTS", "VLA-COPYOBJECTS"),
+        ("APPENDITEMS", "VLA-APPENDITEMS"),
+        ("SAVEAS", "VLA-SAVEAS"),
         ("ADDLINE", "VLA-ADDLINE"),
         ("ADDCIRCLE", "VLA-ADDCIRCLE"),
         ("ADDARC", "VLA-ADDARC"),
@@ -1629,6 +1717,7 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
         ("ADDMTEXT", "VLA-ADDMTEXT"),
         ("ADDPOINT", "VLA-ADDPOINT"),
         ("ADDDIMALIGNED", "VLA-ADDDIMALIGNED"),
+        ("ADDDIMARC", "VLA-ADDDIMARC"),
         ("ADDDIMROTATED", "VLA-ADDDIMROTATED"),
         ("ADDLIGHTWEIGHTPOLYLINE", "VLA-ADDLIGHTWEIGHTPOLYLINE"),
         ("INSERTBLOCK", "VLA-INSERTBLOCK"),
@@ -1675,7 +1764,7 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
         };
         let br = b.lock().unwrap();
         let records = br.ent_get(handle, None).map_err(LispError::Cad)?;
-        let info = crate::curve::extract_curve_info(&records);
+        let info = curve_info(&records, handle)?;
         let pt = crate::curve::curve_start_point(&info);
         Ok(Value::from_slice(&[Value::Real(pt[0]), Value::Real(pt[1]), Value::Real(pt[2])]))
     });
@@ -1691,7 +1780,7 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
         };
         let br = b.lock().unwrap();
         let records = br.ent_get(handle, None).map_err(LispError::Cad)?;
-        let info = crate::curve::extract_curve_info(&records);
+        let info = curve_info(&records, handle)?;
         let pt = crate::curve::curve_end_point(&info);
         Ok(Value::from_slice(&[Value::Real(pt[0]), Value::Real(pt[1]), Value::Real(pt[2])]))
     });
@@ -1707,7 +1796,7 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
         };
         let br = b.lock().unwrap();
         let records = br.ent_get(handle, None).map_err(LispError::Cad)?;
-        let info = crate::curve::extract_curve_info(&records);
+        let info = curve_info(&records, handle)?;
         Ok(Value::Real(crate::curve::curve_start_param(&info)))
     });
 
@@ -1722,7 +1811,7 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
         };
         let br = b.lock().unwrap();
         let records = br.ent_get(handle, None).map_err(LispError::Cad)?;
-        let info = crate::curve::extract_curve_info(&records);
+        let info = curve_info(&records, handle)?;
         Ok(Value::Real(crate::curve::curve_end_param(&info)))
     });
 
@@ -1742,7 +1831,7 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
         };
         let br = b.lock().unwrap();
         let records = br.ent_get(handle, None).map_err(LispError::Cad)?;
-        let info = crate::curve::extract_curve_info(&records);
+        let info = curve_info(&records, handle)?;
         if !crate::curve::curve_param_in_range(&info, param, true) {
             return Ok(Value::Nil);
         }
@@ -1766,8 +1855,9 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
         };
         let br = b.lock().unwrap();
         let records = br.ent_get(handle, None).map_err(LispError::Cad)?;
-        let info = crate::curve::extract_curve_info(&records);
-        if !crate::curve::curve_param_in_range(&info, param, true) {
+        let info = curve_info(&records, handle)?;
+        let is_line = matches!(info.geometry, crate::curve::CurveGeometry::Line { .. });
+        if !is_line && !crate::curve::curve_param_in_range(&info, param, true) {
             return Ok(Value::Nil);
         }
         let deriv = crate::curve::curve_first_deriv(&info, param);
@@ -1790,7 +1880,7 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
         };
         let br = b.lock().unwrap();
         let records = br.ent_get(handle, None).map_err(LispError::Cad)?;
-        let info = crate::curve::extract_curve_info(&records);
+        let info = curve_info(&records, handle)?;
         if !crate::curve::curve_dist_in_range(&info, dist) {
             return Ok(Value::Nil);
         }
@@ -1814,7 +1904,7 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
         };
         let br = b.lock().unwrap();
         let records = br.ent_get(handle, None).map_err(LispError::Cad)?;
-        let info = crate::curve::extract_curve_info(&records);
+        let info = curve_info(&records, handle)?;
         if !crate::curve::curve_param_in_range(&info, param, false) {
             return Ok(Value::Nil);
         }
@@ -1837,7 +1927,7 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
         };
         let br = b.lock().unwrap();
         let records = br.ent_get(handle, None).map_err(LispError::Cad)?;
-        let info = crate::curve::extract_curve_info(&records);
+        let info = curve_info(&records, handle)?;
         if !crate::curve::curve_dist_in_range(&info, dist) {
             return Ok(Value::Nil);
         }
@@ -1857,9 +1947,30 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
         let extend = args.get(2).is_some_and(|v| v.is_truthy());
         let br = b.lock().unwrap();
         let records = br.ent_get(handle, None).map_err(LispError::Cad)?;
-        let info = crate::curve::extract_curve_info(&records);
+        let info = curve_info(&records, handle)?;
         let closest = crate::curve::curve_closest_point_to_ext(&info, pt, extend);
         Ok(Value::from_slice(&[Value::Real(closest[0]), Value::Real(closest[1]), Value::Real(closest[2])]))
+    });
+
+    let b = bridge.clone();
+    env.def_subr("VLAX-CURVE-GETCLOSESTPOINTTOPROJECTION", move |args, _| {
+        if args.len() < 3 || args.len() > 4 {
+            return Err(LispError::WrongArgCount { expected: "3 or 4 (curve-obj point normal [extend])", actual: args.len() });
+        }
+        let handle = match &args[0] {
+            Value::Ename(h) | Value::VlaObject(h) => *h,
+            other => return Err(LispError::TypeError { expected: "curve ename/vla-object", actual: other.to_string() }),
+        };
+        let pt = parse_point(&args[1]).ok_or_else(|| LispError::TypeError { expected: "point list", actual: args[1].to_string() })?;
+        let dir = parse_point(&args[2]).ok_or_else(|| LispError::TypeError { expected: "point list", actual: args[2].to_string() })?;
+        let extend = args.get(3).is_some_and(|v| v.is_truthy());
+        let br = b.lock().unwrap();
+        let records = br.ent_get(handle, None).map_err(LispError::Cad)?;
+        let info = curve_info(&records, handle)?;
+        Ok(match crate::curve::curve_closest_point_to_projection(&info, pt, dir, extend) {
+            Some(p) => Value::from_slice(&[Value::Real(p[0]), Value::Real(p[1]), Value::Real(p[2])]),
+            None => Value::Nil,
+        })
     });
 
     let b = bridge.clone();
@@ -1873,7 +1984,7 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
         };
         let br = b.lock().unwrap();
         let records = br.ent_get(handle, None).map_err(LispError::Cad)?;
-        let info = crate::curve::extract_curve_info(&records);
+        let info = curve_info(&records, handle)?;
         Ok(if info.is_closed { Value::T } else { Value::Nil })
     });
 
@@ -1892,7 +2003,7 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
         })?;
         let br = b.lock().unwrap();
         let records = br.ent_get(handle, None).map_err(LispError::Cad)?;
-        let info = crate::curve::extract_curve_info(&records);
+        let info = curve_info(&records, handle)?;
         match crate::curve::curve_param_at_point(&info, pt) {
             Some(p) => Ok(Value::Real(p)),
             None => Ok(Value::Nil),
@@ -1914,7 +2025,7 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
         })?;
         let br = b.lock().unwrap();
         let records = br.ent_get(handle, None).map_err(LispError::Cad)?;
-        let info = crate::curve::extract_curve_info(&records);
+        let info = curve_info(&records, handle)?;
         match crate::curve::curve_dist_at_point(&info, pt) {
             Some(d) => Ok(Value::Real(d)),
             None => Ok(Value::Nil),
@@ -1932,7 +2043,7 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
         };
         let br = b.lock().unwrap();
         let records = br.ent_get(handle, None).map_err(LispError::Cad)?;
-        let info = crate::curve::extract_curve_info(&records);
+        let info = curve_info(&records, handle)?;
         Ok(Value::Real(crate::curve::curve_area(&info)))
     });
 
@@ -1952,8 +2063,9 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
         };
         let br = b.lock().unwrap();
         let records = br.ent_get(handle, None).map_err(LispError::Cad)?;
-        let info = crate::curve::extract_curve_info(&records);
-        if !crate::curve::curve_param_in_range(&info, param, true) {
+        let info = curve_info(&records, handle)?;
+        let is_line = matches!(info.geometry, crate::curve::CurveGeometry::Line { .. });
+        if !is_line && !crate::curve::curve_param_in_range(&info, param, true) {
             return Ok(Value::Nil);
         }
         let deriv = crate::curve::curve_second_deriv(&info, param);
@@ -1971,7 +2083,7 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
         };
         let br = b.lock().unwrap();
         let records = br.ent_get(handle, None).map_err(LispError::Cad)?;
-        let info = crate::curve::extract_curve_info(&records);
+        let info = curve_info(&records, handle)?;
         Ok(if crate::curve::curve_is_planar(&info) { Value::T } else { Value::Nil })
     });
 
@@ -1986,7 +2098,7 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
         };
         let br = b.lock().unwrap();
         let records = br.ent_get(handle, None).map_err(LispError::Cad)?;
-        let info = crate::curve::extract_curve_info(&records);
+        let info = curve_info(&records, handle)?;
         Ok(if crate::curve::curve_is_periodic(&info) { Value::T } else { Value::Nil })
     });
 
@@ -2299,36 +2411,6 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
         };
         let br = b.lock().unwrap();
         Ok(if crate::activex::is_vla_write_enabled(&*br, handle) { Value::T } else { Value::Nil })
-    });
-
-    env.def_subr("VLAX-VARIANT-TYPE", |args, _| {
-        if args.len() != 1 {
-            return Err(LispError::WrongArgCount { expected: "1 (var)", actual: args.len() });
-        }
-        let code = match &args[0] {
-            Value::Nil => 0, // vlax-vbEmpty
-            Value::Int(_) => 3, // vlax-vbLong
-            Value::Real(_) => 5, // vlax-vbDouble
-            Value::Str(_) => 8, // vlax-vbString
-            Value::VlaObject(_) | Value::Ename(_) => 9, // vlax-vbObject
-            Value::T => 11, // vlax-vbBoolean
-            Value::Sym(s) if s.as_str() == ":VLAX-TRUE" || s.as_str() == ":VLAX-FALSE" => 11,
-            Value::Cons(_) => {
-                if let Some(items) = args[0].to_vec() {
-                    if items.iter().all(|v| matches!(v, Value::Real(_) | Value::Int(_))) {
-                        8192 + 5 // vlax-vbArray + vlax-vbDouble
-                    } else if items.iter().all(|v| matches!(v, Value::Str(_))) {
-                        8192 + 8 // vlax-vbArray + vlax-vbString
-                    } else {
-                        8192 + 12 // vlax-vbArray + vlax-vbVariant
-                    }
-                } else {
-                    8192 + 12
-                }
-            }
-            _ => 12, // vlax-vbVariant
-        };
-        Ok(Value::Int(code))
     });
 
     env.def_subr("VLAX-TMATRIX", |args, _| {
@@ -2868,7 +2950,9 @@ pub fn register_cad_builtins(env: &mut Env, bridge: Arc<Mutex<dyn CadBridge>>) {
         }
     });
 
+    crate::reactors::register(env);
     crate::dcl::runtime::register_dcl_runtime(env, bridge.clone());
+    crate::color_dialog::register(env, bridge.clone());
     crate::ui_builtins::register_ui_builtins(env, bridge);
 }
 
@@ -2920,6 +3004,17 @@ fn parse_osnap_modes(mode_str: &str) -> Vec<OsnapMode> {
         }
     }
     out
+}
+
+/// The curve of an entity list for `vlax-curve-*`; an entity that is not a curve
+/// is refused as the reference refuses it.
+fn curve_info(records: &[(i16, DxfValue)], handle: u64) -> Result<crate::curve::CurveInfo, LispError> {
+    let info = crate::curve::extract_curve_info(records);
+    if crate::curve::is_curve_type(&info.entity_type) {
+        Ok(info)
+    } else {
+        Err(LispError::Eval(format!("bad argument value: AcDbCurve {handle}")))
+    }
 }
 
 fn collect_osnap_segments(recs: &[(i16, DxfValue)], out: &mut Vec<([f64; 3], [f64; 3])>) {
@@ -3143,7 +3238,7 @@ fn collect_osnap_candidates(
                         pts.push(crate::curve::curve_closest_point_to(&info, query));
                     }
                 }
-                crate::curve::CurveGeometry::Empty => {}
+                crate::curve::CurveGeometry::Empty | crate::curve::CurveGeometry::Parametric(_) => {}
             }
         }
         _ => {}

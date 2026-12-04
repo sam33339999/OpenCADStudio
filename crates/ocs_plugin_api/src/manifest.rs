@@ -253,7 +253,29 @@
 /// `TableOperation::LinetypeLoad` (linetypes from `.lin` text, complex ones
 /// included). A v39 host cannot decode them, so a plugin that sends them
 /// declares v40.
-pub const API_VERSION: u32 = 40;
+/// v41 appends `TableOperation::BlockVisibilitySet` (the visibility state of
+/// one block reference). A v40 host cannot decode it, so a plugin that sends
+/// it declares v41.
+/// v42 appends `HostApi::xrefs` (the drawing's references with their block
+/// references and bounds), `HostApi::set_ribbon_enabled` (grey a ribbon
+/// button out) and `HostApi::set_status_text` (status bar text slots), with
+/// their request/response pairs. A v41 host cannot decode them.
+/// v43 appends `TableOperation::GroupCreate`, `TableOperation::GroupAppend`
+/// (named groups) and `TableOperation::DrawingSaveAs` (save the drawing under
+/// a new name). A v42 host cannot decode them, so a plugin that sends them
+/// declares v43.
+/// v44 appends `TableOperation::GroupRemove` and `TableOperation::GroupDelete`
+/// (take entities out of a named group, delete a group). A v43 host cannot
+/// decode them, so a plugin that sends them declares v44.
+/// v45 appends batched entity write primitives (`HostApi::update_entities` and
+/// `HostApi::remove_entities`) and their IPC request/response variants so bulk
+/// scripts commit entity updates and removals in single IPC frames instead of
+/// one round-trip per entity. A v44 host cannot decode the new wire variants,
+/// so a plugin that sends them declares v45.
+/// v46 appends `TableOperation::CivilPointStylesSet` (a civil point group's
+/// point and label styles, a COGO point's label style). A v45 host cannot
+/// decode it, so a plugin that sends it declares v46.
+pub const API_VERSION: u32 = 46;
 
 /// Oldest plugin API major the current host still loads. This keeps previously
 /// compiled cdylibs usable as long as their vtable layout is a prefix of the

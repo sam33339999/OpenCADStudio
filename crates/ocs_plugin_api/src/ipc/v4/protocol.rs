@@ -320,6 +320,33 @@ mod tests {
                 path: "C:/Sheets/A-101.dwg".into(),
                 layout: Some("A-101".into()),
             },
+            TableOperation::BlockVisibilitySet {
+                insert: document::Handle::new(0x2B),
+                state: "Open".into(),
+            },
+            TableOperation::GroupCreate {
+                name: "Row-1".into(),
+                members: vec![document::Handle::new(0x2C), document::Handle::new(0x2D)],
+            },
+            TableOperation::GroupAppend {
+                name: "Row-1".into(),
+                members: vec![document::Handle::new(0x2E)],
+            },
+            TableOperation::DrawingSaveAs {
+                path: "C:/Sheets/A-101.rev2.dwg".into(),
+            },
+            TableOperation::GroupRemove {
+                name: "Row-1".into(),
+                members: vec![document::Handle::new(0x2C)],
+            },
+            TableOperation::GroupDelete {
+                name: "Row-1".into(),
+            },
+            TableOperation::CivilPointStylesSet {
+                object: document::Handle::new(0x2D),
+                style: None,
+                label_style: Some(document::Handle::new(0x2E)),
+            },
         ] {
             let bytes = bincode::serialize(&PluginRequest::TableOperation {
                 operation: operation.clone(),

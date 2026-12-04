@@ -73,6 +73,8 @@ const MODERN_PROTOCOL_VERSION: &str = "2026-07-28";
 /// picks, the picked group's properties open, and it floats and docks from a
 /// script: `points_pallet`.
 /// The Create Points pallet's Point Creation Settings window: `points_settings`.
+/// The Traverse Editor pallet and its windows: `traverse_editor`; Traverse
+/// Adjustment and its settings: `traverse_adjust`.
 /// `wblock` refuses an existing target unless it is given `overwrite`.
 /// `query`, `text_search`, `entities_create`, `entities_set`, `entities_transform`,
 /// `set_properties`, and `embed_image` gained optional `layout` targeting;
@@ -102,7 +104,7 @@ const MODERN_PROTOCOL_VERSION: &str = "2026-07-28";
 /// `plot_printer`, `plot_commit`, `context_menu_customize` and the `pointer_*` events.
 /// `ocs_capture` and `ocs_render` gained optional `output_path` to write rendered PNGs directly to disk.
 #[cfg(test)]
-const TOOL_SCHEMA_DIGEST: &str = "fe991aa268e93806c3ccd8c913bc9003ea743421dd6deaa2859c341ef4196c0c";
+const TOOL_SCHEMA_DIGEST: &str = "afe01a0806055e84ef5946e56cb1c9e5b05e2fe256898f96f1a367c5c62882a5";
 const MAX_REQUEST: usize = 1_048_576;
 const MAX_RESPONSE: u64 = 16 * 1024 * 1024;
 const CACHE_TTL_MS: u64 = 3_600_000;

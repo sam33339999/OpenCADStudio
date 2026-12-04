@@ -380,6 +380,43 @@ pub enum TableOperation {
     /// Refused when it defines none or a name the drawing already has. Returns
     /// the first linetype's handle (API v40).
     LinetypeLoad { definition: String },
+    /// Show visibility state `state` on the block reference `insert`, as its
+    /// Visibility property does: other references and the definition stay as
+    /// they are. Refused for a block without that state and on a locked layer
+    /// (API v41).
+    BlockVisibilitySet { insert: Handle, state: String },
+    /// Add a named group of the entities `members`, in that order (none is
+    /// allowed: an empty group). Refused for an empty name, a name a group
+    /// already has, or a handle that is not an entity. Returns the group's
+    /// handle (API v43).
+    GroupCreate { name: String, members: Vec<Handle> },
+    /// Append the entities `members` to the group called `name`; those already
+    /// in it are skipped. Refused for an unknown group or a handle that is not
+    /// an entity, with nothing appended. Returns the group's handle (API v43).
+    GroupAppend { name: String, members: Vec<Handle> },
+    /// Save the active drawing to `path`, which then is the drawing's file, as
+    /// SAVEAS does. A `.dxf` path writes DXF; a path without an extension gets
+    /// `.dwg`. An existing file is replaced. Returns a
+    /// null handle (API v43).
+    DrawingSaveAs { path: String },
+    /// Take the entities `members` out of the group called `name`; the group
+    /// stays, even when empty. Refused for an unknown group or a handle that is
+    /// not in it, with nothing removed. Returns the group's handle (API v44).
+    GroupRemove { name: String, members: Vec<Handle> },
+    /// Delete the group called `name`; its entities stay. Refused for an
+    /// unknown group. Returns the deleted group's handle (API v44).
+    GroupDelete { name: String },
+    /// Give the civil point group `object` its point style and point label
+    /// style, or the COGO point `object` its label style, as their properties
+    /// do. The styles are the handles of `AECC_POINT_STYLE` and
+    /// `AECC_LABEL_COLLECTOR_STYLE` objects; `None` keeps a group's style as
+    /// it is. A COGO point takes no point style (its group gives it). One
+    /// undo step; returns `object` (API v46).
+    CivilPointStylesSet {
+        object: Handle,
+        style: Option<Handle>,
+        label_style: Option<Handle>,
+    },
 }
 
 /// The style tables `TableOperation` can rename, delete or make current.
@@ -476,6 +513,29 @@ pub enum SolidOperation {
         layer: Option<String>,
         delete_profile: bool,
     },
+}
+
+/// One reference the drawing attaches, as the External References palette
+/// lists it (API v42).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct XrefInfo {
+    /// The reference's name; a DWG xref's block name.
+    pub name: String,
+    /// `dwg_xref`, `image`, `pdf`, ... as the bridge's `xrefs` read names it.
+    pub kind: String,
+    /// `loaded`, `unloaded`, `not_found`, `failed`, `stale`, ...
+    pub status: String,
+    /// The path the drawing stores.
+    pub saved_path: String,
+    /// Where the host found the file, when it did.
+    pub resolved_path: Option<String>,
+    /// Attached inside another reference rather than to this drawing.
+    pub nested: bool,
+    /// The model-space block references placing a DWG xref.
+    pub inserts: Vec<Handle>,
+    /// The bounds of those references in this drawing's coordinates, while
+    /// the xref is loaded.
+    pub extents: Option<([f64; 3], [f64; 3])>,
 }
 
 /// Value of a host-managed drafting or document setting exposed to plugins.
@@ -2670,6 +2730,47 @@ pub trait HostApi {
         patch: crate::tables::TablePatch,
     ) -> Result<crate::tables::TableRevision, crate::tables::TableReject> {
         self.panel_surface_table_patch(panel_id, patch)
+    }
+
+    /// The references the drawing attaches, a DWG xref with its model-space
+    /// block references and their bounds in this drawing's coordinates
+    /// (API v42).
+    fn xrefs(&mut self) -> Result<Vec<XrefInfo>, String> {
+        Err("this host does not list references".to_owned())
+    }
+
+    /// Grey a ribbon button out (`enabled` false) or enable it again, by its
+    /// tool id: a greyed button cannot be clicked. Returns `false` when no
+    /// ribbon button has that id (API v42).
+    fn set_ribbon_enabled(&mut self, _tool_id: &str, _enabled: bool) -> bool {
+        false
+    }
+
+    /// Show `text` in the status bar under `slot`, replacing what the slot
+    /// showed, or remove the slot with `None`. Slots are shared by all
+    /// plugins, so start the name with your plugin id. Returns `false` when
+    /// the host has no status bar text (API v42).
+    fn set_status_text(&mut self, _slot: &str, _text: Option<&str>) -> bool {
+        false
+    }
+
+    // ---- Batched entity writes (API v45, additive; appended at ABI tail). ----
+
+    /// Replace several existing entities in one host pass, preserving each
+    /// entity's handle and owning block (API v45, additive). Returns one
+    /// outcome per input entity in request order (`false` for unknown handles,
+    /// locked layers, or rejected mutations). Unlike
+    /// [`HostApi::update_entities_transaction`], this does not open its own
+    /// undo step and applies valid items independently.
+    fn update_entities(&mut self, entities: Vec<EntityType>) -> Vec<bool> {
+        entities.into_iter().map(|e| self.update_entity(e)).collect()
+    }
+
+    /// Delete several entities in one host pass (API v45, additive). Returns
+    /// one outcome per input handle in request order (`true` when the entity
+    /// was removed, `false` when absent or on a locked layer).
+    fn remove_entities(&mut self, handles: Vec<Handle>) -> Vec<bool> {
+        handles.into_iter().map(|h| self.remove_entity(h)).collect()
     }
 }
 

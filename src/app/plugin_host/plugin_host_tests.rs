@@ -255,6 +255,121 @@ fn plugin_sets_block_units_in_one_undo_step() {
     assert_eq!(units(&app), 0, "undo puts the old units back");
 }
 
+/// A plugin shows a visibility state on one block reference in one undo step.
+/// The value reads back, also after a save, and the definition and the other
+/// references stay as they are.
+#[test]
+fn plugin_sets_a_visibility_state_on_one_reference() {
+    use crate::scene::block_visibility;
+    use document::entities::{EntityType, Insert, Line};
+    use document::types::Vector3;
+    use ocs_plugin_api::host::TableOperation as Op;
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let line = |y: f64| {
+        EntityType::Line(Line::from_points(
+            Vector3::new(0.0, y, 0.0),
+            Vector3::new(5.0, y, 0.0),
+        ))
+    };
+    let scene = &mut app.tabs[0].scene;
+    scene.define_block_raw("GATE", Vector3::ZERO, vec![line(0.0), line(1.0)]);
+    scene.define_block_raw("PLAIN", Vector3::ZERO, vec![line(0.0)]);
+    let doc = &mut scene.session.document;
+    let record = doc.block_records.get("GATE").unwrap();
+    let (definition, members) = (record.handle, record.entity_handles.clone());
+    let parameter = block_visibility::create(doc, definition, Vector3::new(1.0, 2.0, 0.0)).unwrap();
+    let shut = block_visibility::add_state(doc, parameter, "Shut", 0).unwrap();
+    block_visibility::set_visible(doc, parameter, shut, &[members[0]], false);
+    let mut insert = |name: &str, layer: &str| {
+        let mut insert = Insert::new(name, Vector3::new(20.0, 0.0, 0.0));
+        insert.common.layer = layer.into();
+        doc.add_entity(EntityType::Insert(insert)).unwrap()
+    };
+    let (first, second) = (insert("GATE", "0"), insert("GATE", "0"));
+    let (plain, locked) = (insert("PLAIN", "0"), insert("GATE", "Locked"));
+    let mut layer = document::tables::Layer::new("Locked");
+    layer.handle = doc.allocate_handle();
+    layer.lock();
+    doc.layers.add(layer).unwrap();
+    let open = doc.dynamic_visibility_for_insert(first).unwrap().1.states[0]
+        .name
+        .clone();
+
+    let value = |doc: &document::Document, insert: Handle| {
+        let all = doc
+            .dynamic_block_properties(definition, Some(insert))
+            .unwrap();
+        let found = all.into_iter().find(|p| p.type_code == 5).unwrap();
+        format!("{:?}", found.value)
+    };
+    let hidden = |doc: &document::Document, insert: Handle| {
+        let Some(EntityType::Insert(i)) = doc.get_entity(insert) else {
+            panic!("no reference");
+        };
+        let record = doc.block_records.get(&i.block_name).unwrap();
+        let members = record.entity_handles.iter();
+        members
+            .filter(|h| doc.get_entity(**h).is_some_and(|e| e.common().invisible))
+            .count()
+    };
+    let set = |app: &mut OpenCADStudio, insert: Handle, state: &str| {
+        let mut host = HostSession::new(app, 0);
+        let result = host.table_operation(Op::BlockVisibilitySet {
+            insert,
+            state: state.into(),
+        });
+        drop(host);
+        app.finish_pending_history(0);
+        result
+    };
+    let depth = |app: &OpenCADStudio| app.tabs[0].history.undo_stack.len();
+    let before = depth(&app);
+
+    assert!(set(&mut app, first, "Ajar").is_err(), "no such state");
+    assert!(set(&mut app, plain, "Shut").is_err(), "no states");
+    assert!(
+        set(&mut app, members[0], "Shut").is_err(),
+        "not a reference"
+    );
+    assert!(set(&mut app, locked, "Shut").is_err(), "locked layer");
+    set(&mut app, first, &open).unwrap();
+    assert_eq!(depth(&app), before, "nothing changed, no undo step");
+
+    assert_eq!(set(&mut app, first, "Shut"), Ok(first));
+    assert_eq!(depth(&app), before + 1, "one undo step");
+    let doc = &app.tabs[0].scene.session.document;
+    assert!(value(doc, first).contains("Shut"), "{}", value(doc, first));
+    assert!(value(doc, second).contains(&open), "{}", value(doc, second));
+    assert_eq!((hidden(doc, first), hidden(doc, second)), (1, 0));
+    assert!(
+        !doc.get_entity(members[0]).unwrap().common().invisible,
+        "definition"
+    );
+    for extension in ["dwg", "dxf"] {
+        let bytes = crate::io::save_to_bytes(doc, extension, doc.version).unwrap();
+        let loaded = crate::io::load_bytes(&format!("gate.{extension}"), bytes).unwrap();
+        assert!(value(&loaded, first).contains("Shut"), "{extension}");
+        assert!(value(&loaded, second).contains(&open), "{extension}");
+        assert_eq!(
+            (hidden(&loaded, first), hidden(&loaded, second)),
+            (1, 0),
+            "{extension}"
+        );
+    }
+    set(&mut app, first, "Shut").unwrap();
+    assert_eq!(depth(&app), before + 1, "shown already, no undo step");
+    set(&mut app, first, &open).unwrap();
+    let doc = &app.tabs[0].scene.session.document;
+    assert!(value(doc, first).contains(&open));
+    assert_eq!(hidden(doc, first), 0);
+
+    app.undo_steps(2);
+    let doc = &app.tabs[0].scene.session.document;
+    assert!(value(doc, first).contains(&open), "undo");
+    assert_eq!(hidden(doc, first), 0, "undo");
+}
+
 /// A plugin sets the standard drawing properties and replaces the custom
 /// list (removing and renaming) in one undo step, as DWGPROPS OK does.
 #[test]
@@ -3374,6 +3489,31 @@ fn system_variables_change_without_command_reentry() {
 }
 
 #[test]
+fn view_system_variables_follow_the_view() {
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    {
+        let mut camera = app.tabs[0].scene.view_state.camera.borrow_mut();
+        camera.target = glam::DVec3::new(10.0, 20.0, 0.0);
+    }
+    let height = 2.0 * f64::from(app.tabs[0].scene.view_state.camera.borrow().ortho_size());
+    let host = HostSession::new(&mut app, 0);
+    assert_eq!(host.system_variable("VIEWSIZE"), Some(HostSettingValue::Number(height)));
+    assert_eq!(
+        host.system_variable("viewctr"),
+        Some(HostSettingValue::Text("10,20,0".into()))
+    );
+    // Not drawn yet: no size to give.
+    assert_eq!(host.system_variable("SCREENSIZE"), None);
+    app.tabs[0].scene.selection.borrow_mut().view.vp_size = (1000.0, 500.0);
+    let host = HostSession::new(&mut app, 0);
+    assert_eq!(
+        host.system_variable("SCREENSIZE"),
+        Some(HostSettingValue::Text("1000,500".into()))
+    );
+}
+
+#[test]
 fn xdata_record_round_trips_and_registers_appid() {
     let mut app = OpenCADStudio::new_for_test();
     let mut host = HostSession::new(&mut app, 0);
@@ -5469,4 +5609,142 @@ fn api_v40_cone_sweep_linetype_load_and_xdata_limit() {
         record(16_000).values,
         "the refused record leaves the stored one"
     );
+}
+
+/// A plugin makes a named group, appends to it (members already in it are
+/// skipped), each in one undo step; a taken name, an unknown group or a
+/// handle that is not an entity is refused with nothing changed.
+#[test]
+fn plugin_makes_and_extends_a_named_group() {
+    use ocs_plugin_api::host::TableOperation as Op;
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let mut add_line = |app: &mut OpenCADStudio, x: f64| {
+        let mut line = Line::default();
+        line.end.x = x;
+        app.tabs[0].scene.add_entity(EntityType::Line(line))
+    };
+    let (a, b, c) = (add_line(&mut app, 1.0), add_line(&mut app, 2.0), add_line(&mut app, 3.0));
+    app.finish_pending_history(0);
+    let depth = |app: &OpenCADStudio| app.tabs[0].history.undo_stack.len();
+    let members = |app: &OpenCADStudio, name: &str| {
+        app.tabs[0]
+            .scene
+            .session
+            .groups()
+            .find(|g| g.name == name)
+            .map(|g| g.entities.clone())
+    };
+    let run = |app: &mut OpenCADStudio, op: Op| {
+        let mut host = HostSession::new(app, 0);
+        let result = host.table_operation(op);
+        drop(host);
+        app.finish_pending_history(0);
+        result
+    };
+    let before = depth(&app);
+
+    let made = run(&mut app, Op::GroupCreate { name: "Row-1".into(), members: vec![a, b, a] }).unwrap();
+    assert!(!made.is_null());
+    assert_eq!(members(&app, "Row-1"), Some(vec![a, b]), "in order, once each");
+    assert_eq!(depth(&app), before + 1, "one undo step");
+    assert!(run(&mut app, Op::GroupCreate { name: "row-1".into(), members: vec![] }).is_err(), "taken");
+    assert!(run(&mut app, Op::GroupCreate { name: "a*b".into(), members: vec![] }).is_err(), "bad name");
+    assert!(
+        run(&mut app, Op::GroupCreate { name: "Row-2".into(), members: vec![Handle::new(0xFFFF_FF)] }).is_err(),
+        "not an entity"
+    );
+    assert_eq!(members(&app, "Row-2"), None);
+
+    assert_eq!(run(&mut app, Op::GroupAppend { name: "ROW-1".into(), members: vec![b, c] }), Ok(made));
+    assert_eq!(members(&app, "Row-1"), Some(vec![a, b, c]));
+    assert_eq!(depth(&app), before + 2);
+    assert!(run(&mut app, Op::GroupAppend { name: "Row-1".into(), members: vec![Handle::new(0xFFFF_FF)] }).is_err());
+    assert!(run(&mut app, Op::GroupAppend { name: "Nope".into(), members: vec![a] }).is_err());
+    assert_eq!(depth(&app), before + 2, "refusals record nothing");
+
+    app.undo_steps(1);
+    assert_eq!(members(&app, "Row-1"), Some(vec![a, b]), "undo takes the appended one out");
+}
+
+/// A plugin takes entities out of a named group and deletes a group, each in
+/// one undo step; members keep or lose their back-link to the group with them.
+#[test]
+fn plugin_removes_from_and_deletes_a_named_group() {
+    use ocs_plugin_api::host::TableOperation as Op;
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let mut add_line = |app: &mut OpenCADStudio, x: f64| {
+        let mut line = Line::default();
+        line.end.x = x;
+        app.tabs[0].scene.add_entity(EntityType::Line(line))
+    };
+    let (a, b, c) = (add_line(&mut app, 1.0), add_line(&mut app, 2.0), add_line(&mut app, 3.0));
+    app.finish_pending_history(0);
+    let depth = |app: &OpenCADStudio| app.tabs[0].history.undo_stack.len();
+    let members = |app: &OpenCADStudio, name: &str| {
+        app.tabs[0]
+            .scene
+            .session
+            .groups()
+            .find(|g| g.name == name)
+            .map(|g| g.entities.clone())
+    };
+    let linked = |app: &OpenCADStudio, entity: Handle, group: Handle| {
+        app.tabs[0].scene.session.document.get_entity(entity).unwrap().common().reactors.contains(&group)
+    };
+    let run = |app: &mut OpenCADStudio, op: Op| {
+        let mut host = HostSession::new(app, 0);
+        let result = host.table_operation(op);
+        drop(host);
+        app.finish_pending_history(0);
+        result
+    };
+    let made = run(&mut app, Op::GroupCreate { name: "Row-1".into(), members: vec![a, b, c] }).unwrap();
+    let before = depth(&app);
+
+    assert_eq!(run(&mut app, Op::GroupRemove { name: "row-1".into(), members: vec![b] }), Ok(made));
+    assert_eq!(members(&app, "Row-1"), Some(vec![a, c]));
+    assert!(!linked(&app, b, made) && linked(&app, a, made) && linked(&app, c, made));
+    assert_eq!(depth(&app), before + 1, "one undo step");
+    assert!(run(&mut app, Op::GroupRemove { name: "Row-1".into(), members: vec![a, b] }).is_err(), "b is not in it");
+    assert!(run(&mut app, Op::GroupRemove { name: "Nope".into(), members: vec![a] }).is_err());
+    assert_eq!(members(&app, "Row-1"), Some(vec![a, c]), "a refusal removes nothing");
+
+    assert_eq!(run(&mut app, Op::GroupDelete { name: "ROW-1".into() }), Ok(made));
+    assert_eq!(members(&app, "Row-1"), None);
+    assert!(!linked(&app, a, made) && !linked(&app, c, made));
+    assert!(app.tabs[0].scene.session.document.get_entity(a).is_some(), "the entities stay");
+    assert!(run(&mut app, Op::GroupDelete { name: "Row-1".into() }).is_err());
+    assert_eq!(depth(&app), before + 2, "refusals record nothing");
+
+    app.undo_steps(1);
+    assert_eq!(members(&app, "Row-1"), Some(vec![a, c]), "undo brings the group back");
+    app.undo_steps(1);
+    assert_eq!(members(&app, "Row-1"), Some(vec![a, b, c]));
+}
+
+/// A plugin saves the drawing under a new name; the tab then is that file.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn plugin_saves_the_drawing_under_a_new_name() {
+    use ocs_plugin_api::host::TableOperation as Op;
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let mut line = Line::default();
+    line.end.x = 5.0;
+    app.tabs[0].scene.add_entity(EntityType::Line(line));
+    app.finish_pending_history(0);
+    let dir = std::env::temp_dir().join(format!("ocs-plugin-saveas-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("sheet");
+    let mut host = HostSession::new(&mut app, 0);
+    host.table_operation(Op::DrawingSaveAs { path: target.display().to_string() }).unwrap();
+    assert!(host.table_operation(Op::DrawingSaveAs { path: "  ".into() }).is_err());
+    drop(host);
+    let saved = target.with_extension("dwg");
+    assert!(saved.is_file(), "a name without extension is saved as DWG");
+    assert_eq!(app.tabs[0].current_path.as_deref(), Some(saved.as_path()));
+    assert!(!app.tabs[0].dirty);
+    let _ = std::fs::remove_dir_all(&dir);
 }

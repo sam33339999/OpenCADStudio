@@ -184,6 +184,10 @@ const ROWS: &[Row] = &[
     row("anno_scale_prompt", r#"{"value":"ok"}"#, Code("no_dialog")),
     row("points_settings", r#"{"value":"cancel"}"#, Code("not_open")),
     row("points_settings", "{}", Code("invalid_request")),
+    row("traverse_editor", r#"{"value":"draw=sideways"}"#, Code("invalid_value")),
+    row("traverse_editor", "{}", Code("invalid_request")),
+    row("traverse_adjust", r#"{"value":"apply=Nope"}"#, Code("invalid_value")),
+    row("traverse_adjust", "{}", Code("invalid_request")),
     row(
         "points_tool_dialog",
         r#"{"value":"name=G"}"#,
@@ -382,6 +386,7 @@ const ROWS: &[Row] = &[
     row("ribbon_tab", "{}", Code("invalid_request")),
     row("ribbon_dropdown", r#"{"value":"x"}"#, Completed),
     row("ribbon_dropdown", "{}", Code("invalid_request")),
+    row("plugin_dialog", r#"{"value":"submit"}"#, Code("no_dialog")),
     row("ribbon_press", r#"{"value":"draw/SHAPES"}"#, Completed),
     row("ribbon_press", r#"{"value":"draw/NOSUCH"}"#, Code("no_button")),
     row("ribbon_press", r#"{"value":"draw"}"#, Code("invalid_value")),

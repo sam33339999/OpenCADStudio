@@ -176,18 +176,17 @@ pub fn surface_contours(data: &ArchEntityData, document: &document::Document) ->
 
 /// Whether a surface is large enough for the question. Measured: the same
 /// drawing is asked about or not depending on the memory free before the
-/// application starts (a grid of 360 000 nodes is not asked about with
-/// 3.8 GB free and is with 2.7 GB; one of 640 000 is not with 5.8 GB, one of
-/// 1 000 000 is), whatever the surface style shows: about 8.7 KB a grid node
-/// fits those, and a TIN vertex takes about 6 % more (the grid and TIN limits
-/// measured the same morning). The memory counted is the one available when
-/// this program started, before any drawing was read.
-// ponytail: the memory is read once a run; a run that goes on while other
-// programs take or free memory keeps the start's figure. Without a figure
-// the node counts measured on that morning's machine stand in.
+/// application starts, whatever the surface style shows: a grid of 360 000
+/// nodes is not asked about with 3.8 GB free and is with 2.7 GB, one of
+/// 640 000 is not with 5.8 GB, one of 1 000 000 is with 5.7 GB (about
+/// 8.5 KB a node); a TIN of 360 000 vertices is not with 3.9 GB and is with
+/// 3.3 GB (about 10.4 KB a vertex). The memory counted is the one available
+/// as the drawing opens, with what this program itself holds given back.
+// ponytail: fitted limits; without a memory figure the node counts measured
+// on the first morning's machine stand in.
 fn is_large(data: &ArchEntityData) -> bool {
-    const GRID_NODE_BYTES: f64 = 8.7 * 1024.0;
-    const TIN_VERTEX_BYTES: f64 = 9.2 * 1024.0;
+    const GRID_NODE_BYTES: f64 = 8.5 * 1024.0;
+    const TIN_VERTEX_BYTES: f64 = 10.4 * 1024.0;
     let (count, bytes, fallback) = match grid_surface(data) {
         Some(g) => (g.columns.iter().map(|c| c.nodes.len()).sum::<usize>(), GRID_NODE_BYTES, 272_000),
         None => match data.tin_surface() {
@@ -195,7 +194,7 @@ fn is_large(data: &ArchEntityData) -> bool {
             None => return false,
         },
     };
-    match crate::sysinfo::system_info().ram_available {
+    match crate::sysinfo::ram_available_without_us() {
         0 => count >= fallback,
         free => count as f64 * bytes > free as f64,
     }
@@ -259,18 +258,17 @@ fn view_scale() -> f64 {
     f64::from_bits(VIEW_SCALE.load(std::sync::atomic::Ordering::Relaxed))
 }
 
-/// The closest contour interval a surface drawn with less detail shows at
-/// a view of `world_per_pixel` drawing units a logical pixel; 0 where it
-/// shows all its contours. Measured on grids of 1 and 2 units, minor
-/// intervals of 0.5 and 1 and an elevation range of 10: all contours (majors
-/// included) while a device pixel is under 0.2415·√spacing units; past it
-/// a first level, a second one at √2 times that, no more; a level draws the
-/// elevations that are multiples of a twentieth of the range times 2^level
-/// (1, then 2), never closer than the minor interval, the majors among them
-/// as majors.
-// ponytail: fitted on one elevation range and two spacings, so a
-// twentieth of the range could as well be an absolute 0.5; a TIN takes the
-// mean spacing of its points.
+/// What a surface drawn with less detail needs between its contours at a
+/// view of `world_per_pixel` drawing units a logical pixel; 0 where it
+/// shows all its contours. Measured on grids of 1 and 2 units, elevation
+/// ranges of 5, 10 and 20 and minor intervals of 0.5 and 1: all contours
+/// (majors included) while a device pixel is under 0.2395·spacing^0.485
+/// units; past it a first level, a second at √2 times that, no more. A
+/// level needs range²·2^(level−1)/100: a range of 10 shows 1 then 2, one of
+/// 20 already 2, one of 5 never fewer contours (see [`less_detail_interval`]).
+// ponytail: fitted to those samples (the range enters squared because a
+// range of 5 is never thinned out at the second level); a TIN takes the mean
+// spacing of its points.
 pub fn less_detail_step(data: &ArchEntityData, world_per_pixel: f64) -> f64 {
     if !(world_per_pixel > 0.0 && world_per_pixel.is_finite()) {
         return 0.0;
@@ -292,13 +290,25 @@ pub fn less_detail_step(data: &ArchEntityData, world_per_pixel: f64) -> f64 {
         let (lo, hi) = zs.iter().fold((f64::MAX, f64::MIN), |(a, b), z| (a.min(*z), b.max(*z)));
         Some((spacing, if hi > lo { hi - lo } else { 0.0 }))
     });
-    let start = 0.2415 * spacing.sqrt();
+    let start = 0.2395 * spacing.powf(0.485);
     let device = world_per_pixel / display_scale();
     if !(start > 0.0) || range <= 0.0 || device < start {
         return 0.0;
     }
     let level = ((2.0 * (device / start).log2()).floor() as i32 + 1).clamp(1, 2);
-    range / 20.0 * f64::from(1 << level)
+    range * range / 100.0 * f64::from(1 << (level - 1))
+}
+
+/// The contour interval a surface drawn with less detail shows for the
+/// style's `minor` interval and the `step` [`less_detail_step`] asks for: the
+/// minor interval times the largest power of two not above the step, at most
+/// four times it; elevations that fall on a major interval are drawn as
+/// majors.
+pub fn less_detail_interval(minor: f64, step: f64) -> f64 {
+    if !(minor > 0.0) || step <= minor {
+        return minor;
+    }
+    minor * (step / minor).log2().floor().clamp(0.0, 2.0).exp2()
 }
 
 /// Device pixels to a logical pixel of the screen.
@@ -463,7 +473,7 @@ fn tin_surface(data: &ArchEntityData, document: &document::Document, out: &mut D
     });
     if let Some((minor, major)) = contour_intervals(document, &handles) {
         // Less detail: the contours the model view's scale leaves.
-        let minor = if is_reduced(data) { minor.max(less_detail_step(data, view_scale())) } else { minor };
+        let minor = if is_reduced(data) { less_detail_interval(minor, less_detail_step(data, view_scale())) } else { minor };
         let is_major = move |z: f64| is_major_contour(z, major);
         let contours = move |surface: &TinSurface, want_major: bool| {
             chains(

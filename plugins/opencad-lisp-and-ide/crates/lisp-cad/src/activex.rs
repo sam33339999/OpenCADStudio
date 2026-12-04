@@ -8,7 +8,14 @@ use lisp_core::{Env, LispError, Symbol, Value};
 
 use crate::activex_block;
 use crate::activex_dim;
+use crate::activex_dynamic;
+use crate::activex_layouts;
+use crate::activex_groups::{self, VLA_GROUPS};
+use crate::activex_prefs;
 use crate::activex_mtext;
+use crate::activex_hatch;
+use crate::activex_polyline;
+use crate::activex_mleader;
 use crate::activex_table;
 use crate::bridge::{CadBridge, DxfValue};
 use crate::curve;
@@ -103,6 +110,7 @@ pub enum TableItemKind {
     Block,
     Layout,
     Linetype,
+    Group,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -176,6 +184,7 @@ pub fn dxf_type_to_object_name(dxf_type: &str) -> String {
         "POLYLINE" => "AcDb2dPolyline".to_string(),
         "TEXT" => "AcDbText".to_string(),
         "MTEXT" => "AcDbMText".to_string(),
+        "MULTILEADER" => "AcDbMLeader".to_string(),
         "INSERT" => "AcDbBlockReference".to_string(),
         "ATTRIB" => "AcDbAttribute".to_string(),
         "ATTDEF" => "AcDbAttributeDefinition".to_string(),
@@ -222,7 +231,8 @@ pub(crate) fn val_to_f64(val: &Value) -> Result<f64, LispError> {
 }
 
 pub(crate) fn val_to_point(val: &Value) -> Result<[f64; 3], LispError> {
-    let items = val.to_vec().ok_or_else(|| LispError::TypeError {
+    let items = crate::variants::com_plain(val).to_vec();
+    let items = items.ok_or_else(|| LispError::TypeError {
         expected: "3D point list",
         actual: val.to_string(),
     })?;
@@ -387,8 +397,10 @@ pub fn vlax_collection_items(br: &mut dyn CadBridge, handle: u64) -> Result<Vec<
             .into_iter()
             .map(|n| Value::VlaObject(intern_table_item(TableItemKind::Layout, &n)))
             .collect()),
+        VLA_GROUPS => Ok(activex_groups::collection(br)),
         _ => match lookup_table_item(handle) {
             Some(item) if matches!(item.kind, TableItemKind::Block) => activex_block::items(br, &item.name),
+            Some(item) if matches!(item.kind, TableItemKind::Group) => activex_groups::items(br, &item.name),
             _ => Err(LispError::Cad(format!(
                 "ActiveX object {} is not an iterable collection",
                 object_label(br, handle)
@@ -407,8 +419,11 @@ fn object_label(br: &dyn CadBridge, handle: u64) -> String {
         VLA_LINETYPES => "IAcadLineTypes".to_string(),
         VLA_BLOCKS => "IAcadBlocks".to_string(),
         VLA_LAYOUTS => "IAcadLayouts".to_string(),
+        VLA_GROUPS => "IAcadGroups".to_string(),
         VLA_UTILITY => "IAcadUtility".to_string(),
         VLA_SUMMARY => "IAcadSummaryInfo".to_string(),
+        _ if activex_dynamic::is_property(handle) => activex_dynamic::LABEL.to_string(),
+        _ if activex_prefs::is_prefs(handle) => activex_prefs::label(handle).to_string(),
         _ => {
             if let Some(item) = lookup_table_item(handle) {
                 match item.kind {
@@ -416,6 +431,7 @@ fn object_label(br: &dyn CadBridge, handle: u64) -> String {
                     TableItemKind::Block => "IAcadBlock".to_string(),
                     TableItemKind::Layout => "IAcadLayout".to_string(),
                     TableItemKind::Linetype => "IAcadLineType".to_string(),
+                    TableItemKind::Group => "IAcadGroup".to_string(),
                 }
             } else if let Ok(recs) = br.ent_get(handle, None) {
                 dxf_type_to_object_name(dxf_str(&recs, 0).unwrap_or(""))
@@ -437,6 +453,7 @@ pub fn vlax_get_property(
             "OBJECTNAME" => Ok(Value::Str("IAcadApplication".into())),
             "NAME" => Ok(Value::Str("OpenCAD Studio".into())),
             "VERSION" => Ok(Value::Str("1.0".into())),
+            "PREFERENCES" => Ok(Value::VlaObject(activex_prefs::VLA_PREFERENCES)),
             _ => Err(LispError::Cad(format!(
                 "ActiveX property '{}' is not supported on IAcadApplication",
                 prop_upper
@@ -449,6 +466,7 @@ pub fn vlax_get_property(
             "LINETYPES" => Ok(Value::VlaObject(VLA_LINETYPES)),
             "BLOCKS" => Ok(Value::VlaObject(VLA_BLOCKS)),
             "LAYOUTS" => Ok(Value::VlaObject(VLA_LAYOUTS)),
+            "GROUPS" => Ok(Value::VlaObject(VLA_GROUPS)),
             "UTILITY" => Ok(Value::VlaObject(VLA_UTILITY)),
             "SUMMARYINFO" => Ok(Value::VlaObject(VLA_SUMMARY)),
             "APPLICATION" => Ok(Value::VlaObject(VLA_APP)),
@@ -522,6 +540,7 @@ pub fn vlax_get_property(
                 prop_upper
             ))),
         },
+        VLA_GROUPS => activex_groups::collection_property(br, prop_upper),
         VLA_UTILITY => match prop_upper {
             "OBJECTNAME" => Ok(Value::Str("IAcadUtility".into())),
             "DOCUMENT" => Ok(Value::VlaObject(VLA_DOC)),
@@ -540,6 +559,12 @@ pub fn vlax_get_property(
             }),
         },
         _ => {
+            if activex_dynamic::is_property(handle) {
+                return activex_dynamic::get_property(br, handle, prop_upper);
+            }
+            if activex_prefs::is_prefs(handle) {
+                return activex_prefs::get_property(handle, prop_upper);
+            }
             if let Some(item) = lookup_table_item(handle) {
                 return get_table_item_property(br, &item, prop_upper);
             }
@@ -608,6 +633,7 @@ fn get_table_item_property(
             "NAME" => Ok(Value::Str(item.name.clone())),
             "OBJECTNAME" => Ok(Value::Str("IAcadLayout".into())),
             "DOCUMENT" => Ok(Value::VlaObject(VLA_DOC)),
+            "BLOCK" => activex_layouts::block(br, &item.name),
             _ => Err(LispError::Cad(format!(
                 "ActiveX property '{}' is not supported on IAcadLayout",
                 prop_upper
@@ -617,6 +643,7 @@ fn get_table_item_property(
             "ActiveX property '{}' is not supported on IAcadLineType",
             prop_upper
         ))),
+        TableItemKind::Group => activex_groups::property(br, &item.name, prop_upper),
     }
 }
 
@@ -630,14 +657,32 @@ fn get_entity_property(
     if let Some(value) = crate::activex_attdef::get_property(&records, &etype, prop_upper) {
         return Ok(value);
     }
+    if let Some(value) = activex_dynamic::entity_property(br, handle, &etype, prop_upper) {
+        return Ok(value);
+    }
     let obj_name = dxf_type_to_object_name(&etype);
     if etype == activex_mtext::DXF_NAME {
         if let Some(value) = activex_mtext::get_property(&records, prop_upper) {
             return Ok(value);
         }
     }
+    if etype == activex_hatch::DXF_NAME {
+        if let Some(done) = activex_hatch::get_property(br, handle, &records, prop_upper) {
+            return done;
+        }
+    }
     if etype == activex_table::DXF_NAME {
         if let Some(done) = activex_table::get_property(br, handle, prop_upper) {
+            return done;
+        }
+    }
+    if etype == activex_mleader::DXF_NAME {
+        if let Some(done) = activex_mleader::get_property(br, &records, prop_upper) {
+            return done;
+        }
+    }
+    if etype == activex_polyline::DXF_NAME {
+        if let Some(done) = activex_polyline::get_property(&records, prop_upper) {
             return done;
         }
     }
@@ -650,6 +695,8 @@ fn get_entity_property(
     match prop_upper {
         "OBJECTNAME" | "ENTITYNAME" => Ok(Value::Str(obj_name)),
         "HANDLE" => Ok(Value::Str(format!("{:X}", handle))),
+        // The id the methods that take one (`SetBlockAttributeValue`) expect.
+        "OBJECTID" | "OBJECTID32" => Ok(Value::Int(handle as i64)),
         "DOCUMENT" => Ok(Value::VlaObject(VLA_DOC)),
         "APPLICATION" => Ok(Value::VlaObject(VLA_APP)),
         "LAYER" => Ok(Value::Str(dxf_str(&records, 8).unwrap_or("0").to_string())),
@@ -791,6 +838,7 @@ pub fn vlax_put_property(
     prop_upper: &str,
     val: &Value,
 ) -> Result<Value, LispError> {
+    let val = &crate::variants::com_plain(val);
     if handle == VLA_DOC {
         if prop_upper == "ACTIVELAYER" {
             let layer_name = match val {
@@ -826,6 +874,12 @@ pub fn vlax_put_property(
         return Ok(Value::Nil);
     }
 
+    if activex_dynamic::is_property(handle) {
+        return activex_dynamic::put_property(br, handle, prop_upper, val);
+    }
+    if activex_prefs::is_prefs(handle) {
+        return activex_prefs::put_property(handle, prop_upper, val);
+    }
     if let Some(item) = lookup_table_item(handle) {
         if activex_items::has_property(&item.kind, prop_upper, true) {
             return activex_items::put_property(br, &item, prop_upper, val);
@@ -892,8 +946,23 @@ pub fn vlax_put_property(
             return br.ent_mod(&records).map(|_| Value::Nil).map_err(LispError::Cad);
         }
     }
+    if etype == activex_hatch::DXF_NAME {
+        if let Some(done) = activex_hatch::put_property(br, handle, prop_upper, val) {
+            return done;
+        }
+    }
     if etype == activex_table::DXF_NAME {
         if let Some(done) = activex_table::put_property(br, handle, prop_upper, val) {
+            return done;
+        }
+    }
+    if etype == activex_mleader::DXF_NAME {
+        if let Some(done) = activex_mleader::put_property(br, &records, prop_upper, val) {
+            return done;
+        }
+    }
+    if etype == activex_polyline::DXF_NAME {
+        if let Some(done) = activex_polyline::put_property(br, &records, prop_upper, val) {
             return done;
         }
     }
@@ -1166,8 +1235,11 @@ pub fn vlax_invoke_method(
     extra: &[Value],
     env_rc: &mut Rc<RefCell<Env>>,
 ) -> Result<Value, LispError> {
+    let extra: Vec<Value> = extra.iter().map(crate::variants::com_plain).collect();
+    let extra = &extra[..];
     match handle {
         VLA_DOC => match method_upper {
+            "SAVEAS" => activex_groups::save_as(br, extra),
             "STARTUNDOMARK" => {
                 br.start_undo_mark().map_err(LispError::Cad)?;
                 Ok(Value::Nil)
@@ -1180,6 +1252,7 @@ pub fn vlax_invoke_method(
                 br.redraw(None, None).map_err(LispError::Cad)?;
                 Ok(Value::Nil)
             }
+            "COPYOBJECTS" => activex_layouts::copy_objects(br, extra),
             _ => Err(LispError::Cad(format!(
                 "ActiveX method '{}' is not supported on IAcadDocument",
                 method_upper
@@ -1299,15 +1372,23 @@ pub fn vlax_invoke_method(
                 let name = found.ok_or_else(|| LispError::Cad(format!("Layout {} not found", extra[0])))?;
                 Ok(Value::VlaObject(intern_table_item(TableItemKind::Layout, name)))
             }
+            "ADD" => activex_layouts::add(br, extra),
             _ => Err(LispError::Cad(format!(
                 "ActiveX method '{}' is not supported on IAcadLayouts",
                 method_upper
             ))),
         },
+        VLA_GROUPS => activex_groups::collection_method(br, method_upper, extra),
         _ => {
             if let Some(item) = lookup_table_item(handle) {
                 if matches!(item.kind, TableItemKind::Block) {
                     return activex_block::invoke(br, handle, &item, method_upper, extra);
+                }
+                if item.kind == TableItemKind::Layout && method_upper == "COPYFROM" {
+                    return activex_layouts::copy_from(br, &item.name, extra);
+                }
+                if matches!(item.kind, TableItemKind::Group) {
+                    return activex_groups::invoke(br, &item.name, method_upper, extra);
                 }
             }
             if is_synthetic_vla_handle(handle) {
@@ -1363,7 +1444,9 @@ pub(crate) fn invoke_space_method(
             Ok(Value::VlaObject(h))
         }
         "ADDTABLE" => activex_table::add_table(br, extra),
+        "ADDHATCH" => activex_hatch::add_hatch(br, extra),
         "ADDDIMALIGNED" => activex_dim::add_dimension(br, extra, false),
+        "ADDDIMARC" => activex_dim::add_dim_arc(br, extra),
         "ADDDIMROTATED" => activex_dim::add_dimension(br, extra, true),
         "ADDCIRCLE" => {
             if extra.len() != 2 {
@@ -1543,8 +1626,23 @@ fn invoke_entity_method(
     let records = br.ent_get(handle, None).map_err(LispError::Cad)?;
     let etype = dxf_str(&records, 0).unwrap_or("").to_ascii_uppercase();
     let obj_name = dxf_type_to_object_name(&etype);
+    if etype == activex_hatch::DXF_NAME {
+        if let Some(done) = activex_hatch::invoke(br, handle, method_upper, extra) {
+            return done;
+        }
+    }
     if etype == activex_table::DXF_NAME {
-        if let Some(done) = activex_table::invoke(br, handle, method_upper, extra) {
+        if let Some(done) = activex_table::invoke(br, handle, method_upper, extra, env_rc) {
+            return done;
+        }
+    }
+    if etype == activex_mleader::DXF_NAME {
+        if let Some(done) = activex_mleader::invoke(br, &records, method_upper, extra) {
+            return done;
+        }
+    }
+    if etype == activex_polyline::DXF_NAME {
+        if let Some(done) = activex_polyline::invoke(br, &records, method_upper, extra, env_rc) {
             return done;
         }
     }
@@ -1553,6 +1651,12 @@ fn invoke_entity_method(
         "DELETE" | "ERASE" => {
             br.ent_del(handle).map_err(LispError::Cad)?;
             Ok(Value::Nil)
+        }
+        "GETDYNAMICBLOCKPROPERTIES" if etype == "INSERT" => {
+            activex_dynamic::properties(br, handle)
+        }
+        "GETEXTENSIONDICTIONARY" => {
+            activex_dynamic::dictionary(br.extension_dictionary(handle), extra)
         }
         "GETATTRIBUTES" if etype == "INSERT" => Ok(Value::from_slice(&insert_attributes(br, handle))),
         "UPDATE" | "HIGHLIGHT" => {
@@ -1804,7 +1908,10 @@ fn invoke_entity_method(
             Ok(Value::Nil)
         }
         "GETBOUNDINGBOX" => {
-            let (min_pt, max_pt) = compute_entity_bbox(&records);
+            let (min_pt, max_pt) = match br.entity_extents(handle) {
+                Some(extents) => extents.map_err(LispError::Cad)?,
+                None => compute_entity_bbox(&records),
+            };
             let min_val = pt_to_lisp(min_pt);
             let max_val = pt_to_lisp(max_pt);
             match extra.len() {
@@ -1830,8 +1937,11 @@ fn invoke_entity_method(
                             })
                         }
                     };
-                    Env::setq(env_rc, min_sym, min_val);
-                    Env::setq(env_rc, max_sym, max_val);
+                    let array = |pt: [f64; 3]| {
+                        lisp_core::SafeArray::from_items(5, pt.map(Value::Real).to_vec())
+                    };
+                    Env::setq(env_rc, min_sym, array(min_pt));
+                    Env::setq(env_rc, max_sym, array(max_pt));
                     Ok(Value::Nil)
                 }
                 n => Err(LispError::WrongArgCount {
@@ -1847,7 +1957,7 @@ fn invoke_entity_method(
     }
 }
 
-fn expand_bbox(min: &mut [f64; 3], max: &mut [f64; 3], pt: [f64; 3]) {
+pub(crate) fn expand_bbox(min: &mut [f64; 3], max: &mut [f64; 3], pt: [f64; 3]) {
     for k in 0..3 {
         if pt[k] < min[k] {
             min[k] = pt[k];
@@ -1858,7 +1968,7 @@ fn expand_bbox(min: &mut [f64; 3], max: &mut [f64; 3], pt: [f64; 3]) {
     }
 }
 
-fn expand_arc_bbox(
+pub(crate) fn expand_arc_bbox(
     min: &mut [f64; 3],
     max: &mut [f64; 3],
     center: [f64; 3],
@@ -2019,6 +2129,11 @@ pub fn compute_entity_bbox(records: &[(i16, DxfValue)]) -> ([f64; 3], [f64; 3]) 
                 }
             }
         }
+        activex_hatch::DXF_NAME => {
+            if let Some(found) = activex_hatch::boundary_box(records) {
+                return found;
+            }
+        }
         "WIPEOUT" => {
             for p in wipeout_outline(records) {
                 expand_bbox(&mut min, &mut max, p);
@@ -2058,7 +2173,8 @@ pub fn vlax_property_available_p(
 ) -> bool {
     match handle {
         VLA_APP => {
-            !check_writable && matches!(prop_upper, "ACTIVEDOCUMENT" | "DOCUMENT" | "OBJECTNAME" | "NAME" | "VERSION")
+            !check_writable
+                && matches!(prop_upper, "ACTIVEDOCUMENT" | "DOCUMENT" | "OBJECTNAME" | "NAME" | "VERSION" | "PREFERENCES")
         }
         VLA_DOC => {
             if check_writable {
@@ -2072,6 +2188,7 @@ pub fn vlax_property_available_p(
                         | "LINETYPES"
                         | "BLOCKS"
                         | "LAYOUTS"
+                        | "GROUPS"
                         | "UTILITY" | "SUMMARYINFO"
                         | "APPLICATION"
                         | "OBJECTNAME"
@@ -2088,6 +2205,7 @@ pub fn vlax_property_available_p(
             !check_writable && matches!(prop_upper, "COUNT" | "OBJECTNAME" | "DOCUMENT")
         }
         VLA_UTILITY => !check_writable && matches!(prop_upper, "OBJECTNAME" | "DOCUMENT"),
+        VLA_GROUPS => activex_groups::collection_has_property(prop_upper, check_writable),
         VLA_SUMMARY => {
             if check_writable {
                 summary_writable(br, prop_upper)
@@ -2096,12 +2214,19 @@ pub fn vlax_property_available_p(
             }
         }
         _ => {
+            if activex_dynamic::is_property(handle) {
+                return activex_dynamic::has_property(prop_upper, check_writable);
+            }
+            if activex_prefs::is_prefs(handle) {
+                return activex_prefs::has_property(handle, prop_upper, check_writable);
+            }
             if let Some(item) = lookup_table_item(handle) {
                 if activex_items::has_property(&item.kind, prop_upper, check_writable) {
                     return true;
                 }
                 return match item.kind {
                     TableItemKind::Linetype => false,
+                    TableItemKind::Group => activex_groups::has_property(prop_upper, check_writable),
                     TableItemKind::Layer => {
                         if check_writable {
                             matches!(prop_upper, "COLOR" | "FREEZE" | "LOCK" | "LAYERON")
@@ -2115,6 +2240,7 @@ pub fn vlax_property_available_p(
                     TableItemKind::Block | TableItemKind::Layout => {
                         !check_writable
                             && (matches!(prop_upper, "NAME" | "OBJECTNAME" | "DOCUMENT")
+                                || (item.kind == TableItemKind::Layout && prop_upper == "BLOCK")
                                 || (matches!(item.kind, TableItemKind::Block)
                                     && activex_block::has_property(prop_upper)))
                     }
@@ -2127,16 +2253,20 @@ pub fn vlax_property_available_p(
             if crate::activex_attdef::has_property(&etype, prop_upper, check_writable) {
                 return true;
             }
+            if activex_dynamic::has_entity_property(&etype, prop_upper) {
+                return !check_writable;
+            }
             let common_ro = matches!(
                 prop_upper,
-                "OBJECTNAME" | "ENTITYNAME" | "HANDLE" | "DOCUMENT" | "APPLICATION"
+                "OBJECTNAME" | "ENTITYNAME" | "HANDLE" | "DOCUMENT" | "APPLICATION" | "OBJECTID" | "OBJECTID32"
             );
             let common_rw = matches!(prop_upper, "LAYER" | "COLOR" | "LINETYPE");
             let type_rw = match etype.as_str() {
                 "LINE" => matches!(prop_upper, "STARTPOINT" | "ENDPOINT"),
                 "CIRCLE" => matches!(prop_upper, "CENTER" | "RADIUS" | "DIAMETER"),
                 "ARC" => matches!(prop_upper, "CENTER" | "RADIUS" | "STARTANGLE" | "ENDANGLE"),
-                "LWPOLYLINE" => matches!(prop_upper, "CLOSED" | "ELEVATION"),
+                "LWPOLYLINE" => matches!(prop_upper, "CLOSED" | "ELEVATION") || activex_polyline::has_property(prop_upper),
+                "MULTILEADER" => activex_mleader::has_property(prop_upper, check_writable),
                 "MTEXT" => matches!(
                     prop_upper,
                     "TEXTSTRING" | "HEIGHT" | "ROTATION" | "INSERTIONPOINT" | "STYLENAME" | "ATTACHMENTPOINT" | "WIDTH"
@@ -2160,6 +2290,7 @@ pub fn vlax_property_available_p(
                     "INSERTIONPOINT" | "ROTATION" | "XSCALEFACTOR" | "YSCALEFACTOR" | "ZSCALEFACTOR"
                 ),
                 activex_dim::DXF_NAME => activex_dim::has_property(&records, prop_upper, true),
+                activex_hatch::DXF_NAME => activex_hatch::has_property(prop_upper, true),
                 activex_table::DXF_NAME => activex_table::has_property(prop_upper, true),
                 _ => false,
             };
@@ -2175,6 +2306,7 @@ pub fn vlax_property_available_p(
                 "INSERT" => matches!(prop_upper, "NAME" | "EFFECTIVENAME" | "HASATTRIBUTES"),
                 "ARC_DIMENSION" | "LARGE_RADIAL_DIMENSION" => prop_upper == "TEXTSTRING",
                 activex_dim::DXF_NAME => activex_dim::has_property(&records, prop_upper, false),
+                activex_hatch::DXF_NAME => activex_hatch::has_property(prop_upper, false),
                 activex_table::DXF_NAME => activex_table::has_property(prop_upper, false),
                 _ => false,
             };
@@ -2201,7 +2333,7 @@ pub fn vlax_method_applicable_p(br: &dyn CadBridge, handle: u64, method_upper: &
                 | "REMOVECUSTOMBYKEY"
                 | "REMOVECUSTOMBYINDEX"
         ),
-        VLA_DOC => matches!(method_upper, "STARTUNDOMARK" | "ENDUNDOMARK" | "REGEN"),
+        VLA_DOC => matches!(method_upper, "STARTUNDOMARK" | "ENDUNDOMARK" | "REGEN" | "COPYOBJECTS" | "SAVEAS"),
         VLA_MODELSPACE | VLA_PAPERSPACE => matches!(
             method_upper,
             "ITEM"
@@ -2213,16 +2345,23 @@ pub fn vlax_method_applicable_p(br: &dyn CadBridge, handle: u64, method_upper: &
                 | "ADDPOINT"
                 | "ADDLIGHTWEIGHTPOLYLINE"
                 | "ADDTABLE"
+                | "ADDHATCH"
                 | "ADDDIMALIGNED"
+                | "ADDDIMARC"
                 | "ADDDIMROTATED"
                 | "INSERTBLOCK"
         ),
-        VLA_LAYERS | VLA_BLOCKS => matches!(method_upper, "ITEM" | "ADD"),
-        VLA_LINETYPES | VLA_LAYOUTS => method_upper == "ITEM",
+        VLA_LAYERS | VLA_BLOCKS | VLA_LAYOUTS => matches!(method_upper, "ITEM" | "ADD"),
+        VLA_LINETYPES => method_upper == "ITEM",
+        VLA_GROUPS => activex_groups::collection_has_method(method_upper),
         _ => {
             if let Some(item) = lookup_table_item(handle) {
-                return matches!(item.kind, TableItemKind::Block)
-                    && activex_block::has_method(&item.name, method_upper);
+                return match item.kind {
+                    TableItemKind::Block => activex_block::has_method(&item.name, method_upper),
+                    TableItemKind::Layout => method_upper == "COPYFROM",
+                    TableItemKind::Group => activex_groups::has_method(method_upper),
+                    _ => false,
+                };
             }
             if is_synthetic_vla_handle(handle) {
                 return false;
@@ -2230,8 +2369,20 @@ pub fn vlax_method_applicable_p(br: &dyn CadBridge, handle: u64, method_upper: &
             let Ok(records) = br.ent_get(handle, None) else {
                 return false;
             };
-            if method_upper == "GETATTRIBUTES" {
+            if method_upper == "GETEXTENSIONDICTIONARY" {
+                return true;
+            }
+            if matches!(method_upper, "GETATTRIBUTES" | "GETDYNAMICBLOCKPROPERTIES") {
                 return dxf_str(&records, 0) == Some("INSERT");
+            }
+            if dxf_str(&records, 0) == Some(activex_hatch::DXF_NAME) && activex_hatch::has_method(method_upper) {
+                return true;
+            }
+            if dxf_str(&records, 0) == Some(activex_polyline::DXF_NAME) && activex_polyline::has_method(method_upper) {
+                return true;
+            }
+            if dxf_str(&records, 0) == Some(activex_mleader::DXF_NAME) && activex_mleader::has_method(method_upper) {
+                return true;
             }
             if dxf_str(&records, 0) == Some(activex_table::DXF_NAME) {
                 if let Some(known) = activex_table::has_method(method_upper) {
@@ -2256,7 +2407,7 @@ pub fn vlax_method_applicable_p(br: &dyn CadBridge, handle: u64, method_upper: &
     }
 }
 
-fn parse_tmatrix(val: &Value) -> Result<[[f64; 4]; 4], LispError> {
+pub(crate) fn parse_tmatrix(val: &Value) -> Result<[[f64; 4]; 4], LispError> {
     let rows = val.to_vec().ok_or_else(|| LispError::TypeError {
         expected: "4x4 transformation matrix",
         actual: val.to_string(),

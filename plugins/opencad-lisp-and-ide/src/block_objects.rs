@@ -6,6 +6,7 @@ use crate::context::{active_interactive, get_global_sender, with_host};
 use lisp_cad::bridge::DxfValue;
 use ocs_plugin_api::host::codec::entities::Point;
 use ocs_plugin_api::host::codec::tables::BlockRecord;
+use ocs_plugin_api::host::codec::types::Vector3;
 use ocs_plugin_api::host::Document as CadDocument;
 use ocs_plugin_api::host::{EntityType, Handle, HostApi, LayerConfig, TableOperation};
 
@@ -35,6 +36,13 @@ pub(super) fn members(doc: &CadDocument, record: &BlockRecord) -> Vec<u64> {
         .collect()
 }
 
+pub(super) fn base_point(doc: &CadDocument, record: &BlockRecord) -> Vector3 {
+    match doc.get_entity(record.block_entity_handle) {
+        Some(EntityType::Block(begin)) => begin.base_point,
+        _ => record.base_point,
+    }
+}
+
 /// `tblsearch` / `tblnext` of a block.
 pub(super) fn block_to_dxf(doc: &CadDocument, record: &BlockRecord) -> Vec<(i16, DxfValue)> {
     // The spaces are drawn in, not defined: `entnext` walks them.
@@ -50,10 +58,7 @@ pub(super) fn block_to_dxf(doc: &CadDocument, record: &BlockRecord) -> Vec<(i16,
             Some(EntityType::AttributeDefinition(_))
         )
     });
-    let base = match doc.get_entity(record.block_entity_handle) {
-        Some(EntityType::Block(begin)) => begin.base_point,
-        _ => record.base_point,
-    };
+    let base = base_point(doc, record);
     let flags = i64::from(record.flags.anonymous)
         | if has_attdef { 2 } else { 0 }
         | if record.flags.is_xref { 4 } else { 0 }
@@ -133,7 +138,7 @@ pub(super) fn next_member(doc: &CadDocument, handle: u64) -> Option<Option<u64>>
 
 /// The drawing as the host holds it. While a command is interactive `document()` is the
 /// command's own copy.
-fn host_document(h: &dyn HostApi) -> CadDocument {
+pub(super) fn host_document(h: &dyn HostApi) -> CadDocument {
     use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
     if active_interactive().is_some() {
         if let Some(sender) = get_global_sender() {
@@ -179,7 +184,7 @@ fn add_stand_in(h: &mut dyn HostApi) -> Result<Handle, String> {
 }
 
 /// Let the host hand out handles above those of the entities a command has not committed yet.
-fn pass_uncommitted_handles(h: &mut dyn HostApi) -> Result<(), String> {
+pub(super) fn pass_uncommitted_handles(h: &mut dyn HostApi) -> Result<(), String> {
     if active_interactive().is_some_and(|a| a.has_uncommitted_handles()) {
         let stand_in = add_stand_in(h)?;
         h.remove_entity(stand_in);
@@ -188,7 +193,7 @@ fn pass_uncommitted_handles(h: &mut dyn HostApi) -> Result<(), String> {
 }
 
 /// Change the copy of the drawing an interactive command works on.
-fn edit_snapshot(edit: impl FnOnce(&mut CadDocument)) {
+pub(super) fn edit_snapshot(edit: impl FnOnce(&mut CadDocument)) {
     if let Some(active) = active_interactive() {
         if let Ok(mut guard) = active.doc_snapshot.lock() {
             if let Some(doc) = guard.as_mut() {

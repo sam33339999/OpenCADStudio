@@ -266,6 +266,22 @@ impl Scene {
             .map(|r| r.handle)
     }
 
+    /// The paper layout a new entity goes to: the one whose block `owner` is,
+    /// else the current sheet when no viewport is active (PSPACE).
+    fn paper_layout_for(&self, owner: Handle) -> Option<String> {
+        if !owner.is_null() && owner != self.model_space_block_handle() {
+            let owned = self.session.document.objects.values().find_map(|o| match o {
+                ObjectType::Layout(l) if l.block_record == owner => Some(l.name.clone()),
+                _ => None,
+            });
+            if owned.is_some() {
+                return owned;
+            }
+        }
+        (self.session.current_layout != "Model" && self.session.active_viewport.is_none())
+            .then(|| self.session.current_layout.clone())
+    }
+
     pub fn add_entity(&mut self, entity: EntityType) -> Handle {
         self.add_entity_internal(entity, true)
     }
@@ -436,6 +452,8 @@ impl Scene {
         // Route to the correct block based on current editing mode:
         //   - BEDIT block editor: geometry belongs to the edited block record,
         //     so it becomes part of the block definition (issue #261).
+        //   - An owner that is a paper layout's block: that layout, whichever
+        //     tab is current (a copy of a sheet onto another sheet).
         //   - PSPACE (paper layout, no active viewport): paper-space layout block.
         //   - MSPACE or model layout: model space (document default).
         let handle = if let Some(br) = self.block_edit.block_edit_block {
@@ -468,8 +486,7 @@ impl Scene {
                 super::block_visibility::admit_member(&mut self.session.document, br, handle, current);
             }
             handle
-        } else if self.session.current_layout != "Model" && self.session.active_viewport.is_none() {
-            let layout_name = self.session.current_layout.clone();
+        } else if let Some(layout_name) = self.paper_layout_for(entity.common().owner_handle) {
             self.session.document
                 .add_entity_to_layout(entity, &layout_name)
                 .unwrap_or(Handle::NULL)
@@ -665,7 +682,10 @@ impl Scene {
     /// existing entity.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn update_entity(&mut self, entity: EntityType) -> bool {
-        self.update_entities_policy(vec![entity], false) == 1
+        self.update_entities_policy(vec![entity], false)
+            .first()
+            .copied()
+            .unwrap_or(false)
     }
 
     /// Batched variant of [`update_entity`]: writes every replacement, then
@@ -673,6 +693,9 @@ impl Scene {
     /// entity.
     pub fn update_entities(&mut self, updates: Vec<EntityType>) -> usize {
         self.update_entities_policy(updates, false)
+            .into_iter()
+            .filter(|&ok| ok)
+            .count()
     }
 
     /// Like [`update_entity`](Self::update_entity) but without the
@@ -681,25 +704,38 @@ impl Scene {
     /// refresh of derived display geometry must not be refused. Locked-layer
     /// policy stays enforced either way.
     pub fn update_entity_plugin(&mut self, entity: EntityType) -> bool {
-        self.update_entities_policy(vec![entity], true) == 1
+        self.update_entities_policy(vec![entity], true)
+            .first()
+            .copied()
+            .unwrap_or(false)
     }
 
     /// Like [`update_entities`](Self::update_entities) but without the
     /// reference-only refusal (see [`update_entity_plugin`](Self::update_entity_plugin)).
     pub fn update_entities_plugin(&mut self, updates: Vec<EntityType>) -> usize {
         self.update_entities_policy(updates, true)
+            .into_iter()
+            .filter(|&ok| ok)
+            .count()
     }
 
-    /// Shared write path of the four `update_entity*` entry points. Locked
-    /// layers always refuse (inside `update_entity_impl`); reference-only
-    /// entities refuse every caller except the plugin-owned `_plugin`
-    /// variants, mirroring the `remove_entities` edit-policy split.
+    /// Batch-replace entities through the plugin policy, returning one outcome
+    /// per input entity in request order and publishing one geometry bump for
+    /// the whole batch.
+    pub fn update_entities_plugin_results(&mut self, updates: Vec<EntityType>) -> Vec<bool> {
+        self.update_entities_policy(updates, true)
+    }
+
+    /// Shared write path of the `update_entity*` entry points. Locked layers
+    /// always refuse (inside `update_entity_impl`); reference-only entities
+    /// refuse every caller except the plugin-owned `_plugin` variants,
+    /// mirroring the `remove_entities` edit-policy split.
     fn update_entities_policy(
         &mut self,
         updates: Vec<EntityType>,
         allow_reference_only: bool,
-    ) -> usize {
-        let mut moved = 0usize;
+    ) -> Vec<bool> {
+        let mut results = Vec::with_capacity(updates.len());
         let mut changed = Vec::with_capacity(updates.len());
         let mut block_owners = Vec::new();
         for entity in updates {
@@ -707,16 +743,16 @@ impl Scene {
                 && (self.session.is_reference_only(entity.common().handle)
                     || self.native_edit_disabled(entity.common().handle))
             {
+                results.push(false);
                 continue;
             }
-            if self.update_entity_impl(entity, &mut changed, &mut block_owners) {
-                moved += 1;
-            }
+            let ok = self.update_entity_impl(entity, &mut changed, &mut block_owners);
+            results.push(ok);
         }
         if !changed.is_empty() || !block_owners.is_empty() {
             self.publish_entity_updates(changed, block_owners);
         }
-        moved
+        results
     }
 
     /// One geometry bump for a set of slot writes already reflected in

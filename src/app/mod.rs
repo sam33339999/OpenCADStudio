@@ -916,6 +916,15 @@ pub(crate) struct SheetSets {
 pub(crate) struct Palettes {
     /// The civil Create Points menu (open, and its folded-open group).
     pub(crate) points_menu: crate::ui::points_menu::PointsMenu,
+    /// The civil Traverse Editor pallet.
+    pub(crate) traverse: crate::ui::traverse_editor::TraverseEditor,
+    /// Traverse Editor Settings while open.
+    pub(crate) traverse_settings: Option<crate::ui::traverse_editor::SettingsWindow>,
+    /// Why Load Balance Tool did not start, while shown.
+    pub(crate) traverse_notice: Option<String>,
+    /// The Traverse Adjustment window and its settings while open.
+    pub(crate) traverse_adjust: Option<crate::ui::window::traverse_adjust::AdjustWindow>,
+    pub(crate) traverse_adjust_settings: Option<crate::ui::window::traverse_adjust::AdjustSettingsWindow>,
     graphic_attributes: crate::ui::window::graphic_attributes::GraphicAttributesState,
     authoring_palette_tab: crate::ui::window::authoring_palettes::Tab,
     /// Point Cloud Manager palette (POINTCLOUDMANAGER).
@@ -2533,6 +2542,8 @@ pub(crate) struct PluginHost {
     plugin_installed_now: rustc_hash::FxHashMap<String, bool>,
     /// A plugin command waiting for the window to draw before it runs.
     pub(super) plugin_frame: Option<plugin_frame::PluginFrame>,
+    /// Status bar text plugins show, by slot (`HostApi::set_status_text`).
+    pub(crate) plugin_status: std::collections::BTreeMap<String, String>,
     /// The waiting command's frame was drawn: it passes the next check.
     pub(super) plugin_frame_drawn: bool,
     /// Commands run to the end where they are (`drive_headless_task`): a
@@ -2746,6 +2757,11 @@ impl OpenCADStudio {
             }),
             palettes: Box::new(Palettes {
                 points_menu: Default::default(),
+                traverse: Default::default(),
+                traverse_settings: None,
+                traverse_notice: None,
+                traverse_adjust: None,
+                traverse_adjust_settings: None,
                 graphic_attributes: Default::default(),
                 authoring_palette_tab: Default::default(),
                 pc_manager: Default::default(),
@@ -3476,6 +3492,7 @@ impl OpenCADStudio {
                 plugin_installing: rustc_hash::FxHashSet::default(),
                 plugin_installed_now: rustc_hash::FxHashMap::default(),
                 plugin_frame: None,
+                plugin_status: Default::default(),
                 plugin_frame_drawn: false,
                 plugin_frame_pass: false,
                 plugin_run: None,

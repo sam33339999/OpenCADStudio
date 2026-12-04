@@ -221,6 +221,8 @@ pub fn eval_with_depth(
         | Value::USubr(_)
         | Value::Ename(_)
         | Value::PickSet(_)
+        | Value::SafeArray(_)
+        | Value::Variant(_)
         | Value::VlaObject(_)
         | Value::CatchError(_)
         | Value::File(_) => return Ok(expr.clone()),
@@ -496,23 +498,19 @@ fn eval_progn(cdr: &Value, env: &mut Rc<RefCell<Env>>, call_depth: usize) -> Res
 
 #[inline(never)]
 fn eval_and(cdr: &Value, env: &mut Rc<RefCell<Env>>, call_depth: usize) -> Result<Value, LispError> {
-    if cdr.is_nil() {
-        return Ok(Value::T);
-    }
-    let mut last = Value::T;
+    // Like the reference, the result is T or nil, never the last value.
     let mut curr = cdr;
     while let Value::Cons(c) = curr {
         let res = eval_with_depth(&c.car, env, call_depth)?;
         if !res.is_truthy() {
             return Ok(Value::Nil);
         }
-        last = res;
         curr = &c.cdr;
     }
     if !curr.is_nil() {
         return Err(LispError::Syntax("Invalid and syntax".into()));
     }
-    Ok(last)
+    Ok(Value::T)
 }
 
 #[inline(never)]
@@ -521,7 +519,7 @@ fn eval_or(cdr: &Value, env: &mut Rc<RefCell<Env>>, call_depth: usize) -> Result
     while let Value::Cons(c) = curr {
         let res = eval_with_depth(&c.car, env, call_depth)?;
         if res.is_truthy() {
-            return Ok(res);
+            return Ok(Value::T);
         }
         curr = &c.cdr;
     }
@@ -1161,8 +1159,12 @@ fn eval_foreach(cdr: &Value, env: &mut Rc<RefCell<Env>>, call_depth: usize) -> R
         }
     };
     let list_val = eval_with_depth(&c2.car, env, call_depth)?;
-    if !matches!(list_val, Value::Cons(_)) || !is_proper_list(&list_val) {
+    if list_val.is_nil() {
         return Ok(Value::Nil);
+    }
+    if !matches!(list_val, Value::Cons(_)) {
+        record_error_primitive("FOREACH");
+        return Err(LispError::Eval(format!("bad argument type: consp {list_val}")));
     }
 
     // Resolve the scope frame for `var_sym` once before iterating instead of walking the chain each step.
@@ -1178,6 +1180,10 @@ fn eval_foreach(cdr: &Value, env: &mut Rc<RefCell<Env>>, call_depth: usize) -> R
             b = &bc.cdr;
         }
         curr = &item_cell.cdr;
+    }
+    if !curr.is_nil() {
+        record_error_primitive("FOREACH");
+        return Err(LispError::Eval(format!("bad argument type: consp {curr}")));
     }
     Ok(last_val)
 }
@@ -1373,6 +1379,13 @@ fn eval_quasiquote(
     }
 }
 
+/// Special forms the reference also accepts as functions (`apply`, `mapcar`, `vl-some`, ...).
+/// `SETQ`, `COND`, `FOREACH` and `DEFUN` are left out: there they fail the same way.
+const APPLICABLE_SPECIAL_FORMS: [Symbol; 11] = [
+    SYM_AND, SYM_OR, SYM_EVAL, SYM_SET, SYM_BOUNDP, SYM_IF, SYM_WHILE, SYM_REPEAT, SYM_PROGN,
+    SYM_TRACE, SYM_UNTRACE,
+];
+
 /// Applies a function to evaluated arguments.
 pub fn apply(func: &Value, args: &[Value], env: &mut Rc<RefCell<Env>>) -> Result<Value, LispError> {
     apply_with_depth(func, args, env, 0)
@@ -1411,6 +1424,13 @@ pub fn apply_with_depth(
         }
 
         Value::USubr(user_fn) => {
+            // The reference refuses a call with a different number of arguments than the
+            // function takes.
+            if args.len() != user_fn.params.len() {
+                let which = if args.len() < user_fn.params.len() { "few" } else { "many" };
+                return Err(LispError::Eval(format!("too {which} arguments")));
+            }
+
             let traced = has_traced_functions() && is_function_traced(user_fn.display_name());
             if traced {
                 trace_enter_usubr(user_fn, args, call_depth);
@@ -1434,8 +1454,11 @@ pub fn apply_with_depth(
                         let val = args.get(i).cloned().unwrap_or(Value::Nil);
                         guard.bindings.bind_fresh(param, val);
                     }
+                    // A local that repeats an argument's name keeps the argument's value.
                     for &local in &user_fn.locals {
-                        guard.bindings.bind_fresh(local, Value::Nil);
+                        if !user_fn.params.contains(&local) {
+                            guard.bindings.bind_fresh(local, Value::Nil);
+                        }
                     }
                 }
                 call_env
@@ -1483,7 +1506,7 @@ pub fn apply_with_depth(
                 return apply_with_depth(&lambda_fn, args, env, call_depth);
             }
             Err(LispError::Eval(format!(
-                "Cannot invoke non-function value: {}",
+                "bad function: {}",
                 func
             )))
         }
@@ -1496,11 +1519,21 @@ pub fn apply_with_depth(
             if let Some(vla_res) = try_apply_dynamic_vla(sym.as_str(), args, env, call_depth)? {
                 return Ok(vla_res);
             }
+            // `(mapcar 'set ...)`, `(apply 'and ...)`, `(vl-some 'eval ...)`: a special form
+            // handed over as a function runs as a call with every argument quoted.
+            if APPLICABLE_SPECIAL_FORMS.contains(sym) {
+                let quoted_args = args.iter().rev().fold(Value::Nil, |tail, arg| {
+                    let quoted =
+                        Value::cons(Value::Sym(SYM_QUOTE), Value::cons(arg.clone(), Value::Nil));
+                    Value::cons(quoted, tail)
+                });
+                return eval_with_depth(&Value::cons(Value::Sym(*sym), quoted_args), env, call_depth);
+            }
             Err(LispError::UnboundSymbol(sym.to_string()))
         }
 
         other => Err(LispError::Eval(format!(
-            "Cannot invoke non-function value: {}",
+            "bad function: {}",
             other
         ))),
     }

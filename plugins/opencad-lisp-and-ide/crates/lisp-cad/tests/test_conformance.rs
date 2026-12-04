@@ -35,9 +35,9 @@ fn test_conformance_special_forms() {
     // progn
     assert_eq!(eval_str("(progn (setq a 1) (setq b 2) (+ a b))", &mut env).unwrap(), Value::Int(3));
     // and / or
-    assert_eq!(eval_str("(and 1 2 3)", &mut env).unwrap(), Value::Int(3));
+    assert_eq!(eval_str("(and 1 2 3)", &mut env).unwrap(), Value::T);
     assert_eq!(eval_str("(and 1 nil 3)", &mut env).unwrap(), Value::Nil);
-    assert_eq!(eval_str("(or nil nil 42 nil)", &mut env).unwrap(), Value::Int(42));
+    assert_eq!(eval_str("(or nil nil 42 nil)", &mut env).unwrap(), Value::T);
 }
 
 #[test]
@@ -203,7 +203,7 @@ fn test_conformance_vl_extensions() {
 
     // vl-list-*
     assert_eq!(eval_str("(vl-list-length '(1 2 3))", &mut env).unwrap(), Value::Int(3));
-    assert_eq!(eval_str("(vl-sort '(3 1 4 1 5) '<)", &mut env).unwrap(), Value::from_slice(&[Value::Int(1), Value::Int(1), Value::Int(3), Value::Int(4), Value::Int(5)]));
+    assert_eq!(eval_str("(vl-sort '(3 1 4 1 5) '<)", &mut env).unwrap(), Value::from_slice(&[Value::Int(1), Value::Int(3), Value::Int(4), Value::Int(5)]));
     assert_eq!(eval_str("(vl-sort-i '(30 10 20) '<)", &mut env).unwrap(), Value::from_slice(&[Value::Int(1), Value::Int(2), Value::Int(0)]));
     assert_eq!(eval_str("(vl-remove 2 '(1 2 3 2 4))", &mut env).unwrap(), Value::from_slice(&[Value::Int(1), Value::Int(3), Value::Int(4)]));
     assert_eq!(eval_str("(vl-every 'numberp '(1 2 3))", &mut env).unwrap(), Value::T);
@@ -249,7 +249,7 @@ fn test_conformance_cad_and_vlax() {
     assert!(matches!(ss, Value::PickSet(_)));
     assert_eq!(eval_str("(sslength ss1)", &mut env).unwrap(), Value::Int(2));
     assert_eq!(eval_str("(ssname ss1 0)", &mut env).unwrap(), last_e);
-    assert_eq!(eval_str("(ssmemb e1 ss1)", &mut env).unwrap(), Value::T);
+    assert_eq!(eval_str("(ssmemb e1 ss1)", &mut env).unwrap(), eval_str("e1", &mut env).unwrap());
 
     // Interactive inputs
     let pt = eval_str("(getpoint \"Pick a point: \")", &mut env).unwrap();
@@ -368,7 +368,7 @@ fn test_table_and_curve_features() {
     assert_eq!(eval_str("(vlax-curve-getEndParam pline)", &mut env).unwrap(), Value::Real(4.0));
     assert_eq!(eval_str("(vlax-curve-getPointAtParam pline 0.5)", &mut env).unwrap(), Value::from_slice(&[Value::Real(50.0), Value::Real(0.0), Value::Real(0.0)]));
     assert_eq!(eval_str("(vlax-curve-getPointAtParam pline 1.5)", &mut env).unwrap(), Value::from_slice(&[Value::Real(100.0), Value::Real(25.0), Value::Real(0.0)]));
-    assert_eq!(eval_str("(vlax-curve-getFirstDeriv pline 0.5)", &mut env).unwrap(), Value::from_slice(&[Value::Real(1.0), Value::Real(0.0), Value::Real(0.0)]));
+    assert_eq!(eval_str("(vlax-curve-getFirstDeriv pline 0.5)", &mut env).unwrap(), Value::from_slice(&[Value::Real(100.0), Value::Real(0.0), Value::Real(0.0)]));
     assert_eq!(eval_str("(vlax-curve-getClosestPointTo pline '(50.0 10.0 0.0))", &mut env).unwrap(), Value::from_slice(&[Value::Real(50.0), Value::Real(0.0), Value::Real(0.0)]));
     assert_eq!(eval_str("(vlax-curve-getDistAtParam pline 4.0)", &mut env).unwrap(), Value::Real(300.0));
     assert_eq!(eval_str("(vlax-curve-getPointAtDist pline 150.0)", &mut env).unwrap(), Value::from_slice(&[Value::Real(100.0), Value::Real(50.0), Value::Real(0.0)]));
@@ -543,6 +543,59 @@ fn test_issue_15_vlax_curve_arc_circle_and_bulged_polyline() {
     .unwrap();
     eval_str("(setq bcirc (entlast))", &mut env).unwrap();
     num_near(eval_str("(vlax-curve-getArea bcirc)", &mut env).unwrap(), 25.0 * pi);
+}
+
+#[test]
+fn vlax_curve_derivatives_periodic_and_projection_follow_the_reference() {
+    let (_mock, mut env) = setup_env();
+    let near = |val: Value, expected: [f64; 3]| {
+        let items: Vec<f64> = val
+            .to_vec()
+            .expect("point list")
+            .iter()
+            .map(|v| match v {
+                Value::Real(r) => *r,
+                Value::Int(n) => *n as f64,
+                other => panic!("expected a number, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(items.len(), 3, "{val}");
+        for k in 0..3 {
+            assert!((items[k] - expected[k]).abs() < 1e-6, "{items:?} vs {expected:?}");
+        }
+    };
+    eval_str("(setq pl (entmakex '((0 . \"LWPOLYLINE\") (100 . \"AcDbEntity\") (100 . \"AcDbPolyline\") (90 . 3) (70 . 0) (10 0.0 30.0) (42 . 1.0) (10 10.0 30.0) (42 . -0.5) (10 10.0 40.0) (10 20.0 40.0))))", &mut env).unwrap();
+    // Arc segments: derivatives with respect to the angle; straight ones: the chord.
+    near(eval_str("(vlax-curve-getFirstDeriv pl 0.0)", &mut env).unwrap(), [0.0, -5.0, 0.0]);
+    near(eval_str("(vlax-curve-getSecondDeriv pl 0.5)", &mut env).unwrap(), [0.0, 5.0, 0.0]);
+    near(eval_str("(vlax-curve-getFirstDeriv pl 1.0)", &mut env).unwrap(), [-5.0, 3.75, 0.0]);
+    near(eval_str("(vlax-curve-getSecondDeriv pl 1.5)", &mut env).unwrap(), [-6.25, 0.0, 0.0]);
+    near(eval_str("(vlax-curve-getFirstDeriv pl 2.5)", &mut env).unwrap(), [10.0, 0.0, 0.0]);
+    assert_eq!(eval_str("(vlax-curve-getFirstDeriv pl 4.0)", &mut env).unwrap(), Value::Nil);
+    near(
+        eval_str("(vlax-curve-getClosestPointToProjection pl '(5.0 20.0 7.0) '(0.0 0.0 1.0))", &mut env).unwrap(),
+        [5.0, 25.0, 0.0],
+    );
+    eval_str("(setq ln (entmakex '((0 . \"LINE\") (10 0.0 0.0 0.0) (11 10.0 0.0 0.0))))", &mut env).unwrap();
+    near(
+        eval_str("(vlax-curve-getClosestPointToProjection ln '(5.0 3.0 2.0) '(0.0 1.0 1.0))", &mut env).unwrap(),
+        [5.0, 0.0, 0.0],
+    );
+
+    // Periodic: a closed polyline is, but takes no parameter past its end; one that
+    // only ends on its first vertex is neither closed nor periodic.
+    eval_str("(setq pc (entmakex '((0 . \"LWPOLYLINE\") (100 . \"AcDbEntity\") (100 . \"AcDbPolyline\") (90 . 4) (70 . 1) (10 0.0 0.0) (10 100.0 0.0) (10 100.0 50.0) (10 0.0 50.0))))", &mut env).unwrap();
+    assert_eq!(eval_str("(vlax-curve-isPeriodic pc)", &mut env).unwrap(), Value::T);
+    assert_eq!(eval_str("(vlax-curve-getPointAtParam pc 4.5)", &mut env).unwrap(), Value::Nil);
+    eval_str("(setq po (entmakex '((0 . \"LWPOLYLINE\") (100 . \"AcDbEntity\") (100 . \"AcDbPolyline\") (90 . 3) (70 . 0) (10 0.0 0.0) (10 5.0 0.0) (10 0.0 0.0))))", &mut env).unwrap();
+    assert_eq!(eval_str("(vlax-curve-isPeriodic po)", &mut env).unwrap(), Value::Nil);
+    assert_eq!(eval_str("(vlax-curve-isClosed po)", &mut env).unwrap(), Value::Nil);
+    assert_eq!(eval_str("(vlax-curve-getEndParam po)", &mut env).unwrap(), Value::Real(2.0));
+
+    // Not a curve.
+    eval_str("(setq tx (entmakex '((0 . \"TEXT\") (10 0.0 0.0 0.0) (40 . 1.0) (1 . \"a\"))))", &mut env).unwrap();
+    let msg = eval_str("(vl-catch-all-error-message (vl-catch-all-apply 'vlax-curve-getEndParam (list tx)))", &mut env).unwrap();
+    assert!(msg.to_string().contains("bad argument value: AcDbCurve"), "{msg}");
 }
 
 #[test]
@@ -1035,7 +1088,8 @@ fn test_issue_16_followup_builtins_strings_sys_activex_dicts() {
     // vl-symbolp / vl-symbol-value
     eval_str("(setq _my_sym_val 99)", &mut env).unwrap();
     assert_eq!(eval_str("(vl-symbolp '_my_sym_val)", &mut env).unwrap(), Value::T);
-    assert_eq!(eval_str("(vl-symbolp nil)", &mut env).unwrap(), Value::T);
+    // nil is the empty list in the reference, not a symbol.
+    assert_eq!(eval_str("(vl-symbolp nil)", &mut env).unwrap(), Value::Nil);
     assert_eq!(eval_str("(vl-symbolp T)", &mut env).unwrap(), Value::T);
     assert_eq!(eval_str("(vl-symbolp 99)", &mut env).unwrap(), Value::Nil);
     assert_eq!(eval_str("(vl-symbol-value '_my_sym_val)", &mut env).unwrap(), Value::Int(99));
@@ -1047,7 +1101,8 @@ fn test_issue_16_followup_builtins_strings_sys_activex_dicts() {
     let mk_str = mk_dir.to_string_lossy().replace('\\', "/");
     assert_eq!(eval_str(&format!("(vl-mkdir \"{mk_str}\")"), &mut env).unwrap(), Value::T);
     assert_eq!(eval_str(&format!("(vl-file-directory-p \"{mk_str}\")"), &mut env).unwrap(), Value::T);
-    assert_eq!(eval_str(&format!("(vl-mkdir \"{mk_str}\")"), &mut env).unwrap(), Value::Nil);
+    // A folder that is already there counts as made, as in the reference.
+    assert_eq!(eval_str(&format!("(vl-mkdir \"{mk_str}\")"), &mut env).unwrap(), Value::T);
     let _ = std::fs::remove_dir(&mk_dir);
 
     // textscr / graphscr / grclear / grtext
@@ -1127,8 +1182,9 @@ fn test_issue_16_followup_builtins_strings_sys_activex_dicts() {
     assert_eq!(eval_str("(vlax-curve-getParamAtDist _cln 11.0)", &mut env).unwrap(), Value::Nil);
     assert_eq!(eval_str("(vlax-curve-getPointAtParam _cln 11.0)", &mut env).unwrap(), Value::Nil);
     assert_eq!(eval_str("(vlax-curve-getDistAtParam _cln -0.5)", &mut env).unwrap(), Value::Nil);
-    assert_eq!(eval_str("(vlax-curve-getFirstDeriv _cln 15.0)", &mut env).unwrap(), Value::Nil);
-    assert_eq!(eval_str("(vlax-curve-getSecondDeriv _cln 15.0)", &mut env).unwrap(), Value::Nil);
+    // A line's derivatives exist at any parameter (the reference gives them past the end).
+    assert_eq!(eval_str("(vlax-curve-getFirstDeriv _cln 15.0)", &mut env).unwrap(), Value::from_slice(&[Value::Real(10.0), Value::Real(0.0), Value::Real(0.0)]));
+    assert_eq!(eval_str("(vlax-curve-getSecondDeriv _cln 15.0)", &mut env).unwrap(), Value::from_slice(&[Value::Real(0.0), Value::Real(0.0), Value::Real(0.0)]));
     assert_eq!(
         eval_str("(progn (setq _d 0.0 _cnt 0) (while (vlax-curve-getPointAtDist _cln _d) (setq _cnt (1+ _cnt) _d (+ _d 5.0))) _cnt)", &mut env).unwrap(),
         Value::Int(3) // d = 0.0, 5.0, 10.0

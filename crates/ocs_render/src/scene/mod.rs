@@ -2843,9 +2843,6 @@ pub struct Tessellation {
     /// several times per gesture; replay the journal once per key instead
     /// of once per consult.
     interaction_overlay_changes: RefCell<Option<OverlayChanges>>,
-    /// Shared empty map for 3-D wireframe, where true depth wins instead of
-    /// the entity submission order used by the optimized 2-D style.
-    no_draw_depths: Arc<HashMap<u64, [f32; 2]>>,
     /// Pending REDRAW force set, keyed by viewport `instance_id`. Populated by
     /// `request_refresh` and drained per-id by `refresh_consume` from whichever
     /// builder owns that instance. Never touches geometry_epoch/block_epoch.
@@ -2971,7 +2968,6 @@ impl Tessellation {
             wire_cache: RefCell::new(None),
             interaction_index_pending_key: std::cell::Cell::new(None),
             interaction_overlay_changes: RefCell::new(None),
-            no_draw_depths: Arc::new(HashMap::default()),
             pending_refresh: std::cell::RefCell::new(rustc_hash::FxHashSet::default()),
             last_tess_ms: std::cell::Cell::new(0.0),
             last_tess_wires: std::cell::Cell::new(0),
@@ -3440,6 +3436,13 @@ pub struct Previews {
     pub preview_text: Vec<crate::scene::pipeline::text_gpu::TextVertex>,
     /// Committed-segment wire drawn during multi-point commands (normal colour).
     pub interim_wire: Option<WireModel>,
+    /// Temporary graphics a tool leaves on the drawing (the Traverse
+    /// Editor's labels): drawn until REGEN or the tool clears them, never
+    /// part of the drawing.
+    pub temp_graphics: Vec<WireModel>,
+    /// Earlier temporary graphics a tool left behind (not erased when it
+    /// moved on); REGEN clears them.
+    pub kept_temp_graphics: Vec<WireModel>,
 }
 
 impl Previews {
@@ -3453,6 +3456,8 @@ impl Previews {
             preview_hatches: Arc::new(Vec::new()),
             preview_text: vec![],
             interim_wire: None,
+            temp_graphics: vec![],
+            kept_temp_graphics: vec![],
         }
     }
 }
