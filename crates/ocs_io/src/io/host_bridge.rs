@@ -20,6 +20,36 @@ pub fn is_valid_host_origin(origin: &str) -> bool {
     !origin.is_empty() && origin != "null"
 }
 
+/// The `<meta>` a deployment adds to the page to let other origins embed it.
+#[allow(dead_code)]
+pub const HOST_ORIGINS_META: &str = "ocs-embed-origins";
+
+/// Origins a deployment lets embed the app besides its own, as listed in the
+/// page's `ocs-embed-origins` meta (separated by spaces or commas). Only exact
+/// `http(s)://host[:port]` origins count: a wildcard, a path or an opaque
+/// origin is dropped, so a typo never widens the list.
+#[allow(dead_code)]
+pub fn parse_host_origins(raw: &str) -> Vec<String> {
+    let mut origins: Vec<String> = Vec::new();
+    for entry in raw.split(|c: char| c.is_whitespace() || c == ',') {
+        let entry = entry.trim_end_matches('/');
+        if entry.contains('*') {
+            continue;
+        }
+        let Ok(parsed) = url::Url::parse(entry) else {
+            continue;
+        };
+        if !matches!(parsed.scheme(), "http" | "https") {
+            continue;
+        }
+        let origin = parsed.origin().ascii_serialization();
+        if origin.eq_ignore_ascii_case(entry) && !origins.contains(&origin) {
+            origins.push(origin);
+        }
+    }
+    origins
+}
+
 #[allow(dead_code)]
 pub fn sanitize_host_filename(raw: &str) -> String {
     let cleaned: String = raw
@@ -151,6 +181,11 @@ mod web {
     static INSTALLED: OnceLock<()> = OnceLock::new();
     static COMMAND_QUEUE: Mutex<VecDeque<HostCommand>> = Mutex::new(VecDeque::new());
     static PENDING_SAVES: Mutex<VecDeque<PendingSave>> = Mutex::new(VecDeque::new());
+    /// Control requests from the host, as (host id, request JSON).
+    static CONTROL_QUEUE: Mutex<VecDeque<(String, String)>> = Mutex::new(VecDeque::new());
+    static HOST_ORIGINS: OnceLock<Vec<String>> = OnceLock::new();
+    /// The origin the parent last spoke from; replies go only there.
+    static HOST_ORIGIN: Mutex<Option<String>> = Mutex::new(None);
     static NEXT_SAVE_ID: AtomicU64 = AtomicU64::new(1);
     static DIRTY_STATE: AtomicU8 = AtomicU8::new(0);
 
@@ -181,6 +216,33 @@ mod web {
         js_sys::Reflect::get(obj, &key.into()).ok()?.as_bool()
     }
 
+    /// Origins the parent page may have: the app's own, then the ones the
+    /// deployment lists in the page's `ocs-embed-origins` meta.
+    fn host_origins() -> &'static [String] {
+        HOST_ORIGINS.get_or_init(|| {
+            let Some(window) = web_sys::window() else {
+                return Vec::new();
+            };
+            let mut origins = Vec::new();
+            let own = window.location().origin().unwrap_or_default();
+            if super::is_valid_host_origin(&own) {
+                origins.push(own);
+            }
+            let selector = format!("meta[name=\"{}\"]", super::HOST_ORIGINS_META);
+            let listed = window
+                .document()
+                .and_then(|document| document.query_selector(&selector).ok().flatten())
+                .and_then(|meta| meta.get_attribute("content"))
+                .unwrap_or_default();
+            for origin in super::parse_host_origins(&listed) {
+                if !origins.contains(&origin) {
+                    origins.push(origin);
+                }
+            }
+            origins
+        })
+    }
+
     pub fn install() {
         if !is_embed_mode() {
             return;
@@ -189,14 +251,13 @@ mod web {
             let Some(window) = web_sys::window() else {
                 return;
             };
-            let expected_origin = window.location().origin().unwrap_or_default();
-            if !super::is_valid_host_origin(&expected_origin) {
+            if host_origins().is_empty() {
                 return;
             }
             let closure = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(
                 move |event: web_sys::MessageEvent| {
                     let origin = event.origin();
-                    if !super::is_valid_host_origin(&origin) || origin != expected_origin {
+                    if !super::is_valid_host_origin(&origin) || !host_origins().contains(&origin) {
                         return;
                     }
                     let Some(win) = web_sys::window() else {
@@ -217,6 +278,7 @@ mod web {
                     let Some(msg_type) = str_prop(&data, "type") else {
                         return;
                     };
+                    *HOST_ORIGIN.lock().unwrap_or_else(|e| e.into_inner()) = Some(origin);
                     let cmd = match msg_type.as_str() {
                         "ocs:open" => {
                             let raw_name = str_prop(&data, "name")
@@ -266,6 +328,10 @@ mod web {
                             name: str_prop(&data, "name"),
                             error: str_prop(&data, "error"),
                         }),
+                        "ocs:control" => {
+                            queue_control(&data);
+                            None
+                        }
                         _ => None,
                     };
                     if let Some(cmd) = cmd {
@@ -287,6 +353,9 @@ mod web {
             for cap in ["dwg", "dxf", "readOnly", "save", "saveId", "dirty"] {
                 caps.push(&JsValue::from_str(cap));
             }
+            if is_automation_allowed() {
+                caps.push(&JsValue::from_str("control"));
+            }
             post_to_host(
                 "ocs:ready",
                 &[
@@ -296,6 +365,57 @@ mod web {
                 None,
             );
         });
+    }
+
+    /// Queue one `ocs:control` message: `request` is a control request, as an
+    /// object or as JSON text, and `id` comes back on its `ocs:control-reply`.
+    fn queue_control(data: &JsValue) {
+        if !is_automation_allowed() {
+            emit_error(
+                "control_disabled",
+                "Control requests need automation=1 in the embed URL.",
+            );
+            return;
+        }
+        let id = str_prop(data, "id").unwrap_or_default();
+        let request = js_sys::Reflect::get(data, &"request".into()).unwrap_or(JsValue::UNDEFINED);
+        let text = request.as_string().or_else(|| {
+            request
+                .is_object()
+                .then(|| js_sys::JSON::stringify(&request).ok())
+                .flatten()
+                .and_then(|text| text.as_string())
+        });
+        let Some(text) = text else {
+            emit_error(
+                "invalid_control",
+                "Host control request must be an object or JSON text.",
+            );
+            return;
+        };
+        let mut queue = CONTROL_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if !super::push_bounded(&mut queue, (id, text), super::MAX_HOST_QUEUE) {
+            drop(queue);
+            emit_error("queue_full", "Host command queue is full.");
+        }
+    }
+
+    /// The next control request the host sent, as (host id, request JSON).
+    pub fn take_control() -> Option<(String, String)> {
+        CONTROL_QUEUE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
+    }
+
+    /// Answer the host's `ocs:control` request `id` with the reply JSON.
+    pub fn emit_control_reply(id: &str, reply: &str) {
+        let reply = js_sys::JSON::parse(reply).unwrap_or_else(|_| JsValue::from_str(reply));
+        post_to_host(
+            "ocs:control-reply",
+            &[("id", JsValue::from_str(id)), ("reply", reply)],
+            None,
+        );
     }
 
     pub fn take_command() -> Option<HostCommand> {
@@ -398,23 +518,32 @@ mod web {
         let Ok(Some(parent)) = window.parent() else {
             return;
         };
-        let Ok(origin) = window.location().origin() else {
-            return;
+        // Until the parent has spoken its origin is unknown: offer the message
+        // to every allowed origin, of which the browser delivers only the one
+        // the parent really has.
+        let known = HOST_ORIGIN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let targets: Vec<String> = match known {
+            Some(origin) => vec![origin],
+            None => host_origins().to_vec(),
         };
-        if !super::is_valid_host_origin(&origin) {
-            return;
-        }
         let obj = js_sys::Object::new();
         let _ = js_sys::Reflect::set(&obj, &"source".into(), &"opencadstudio-embed".into());
         let _ = js_sys::Reflect::set(&obj, &"type".into(), &msg_type.into());
         for (key, value) in fields {
             let _ = js_sys::Reflect::set(&obj, &(*key).into(), value);
         }
-        if let Some(buf) = transfer_buf {
-            let transfer = js_sys::Array::of1(buf);
-            let _ = parent.post_message_with_transfer(&obj, &origin, &transfer);
-        } else {
-            let _ = parent.post_message(&obj, &origin);
+        // A buffer can be transferred once, so it is copied when there is
+        // more than one origin to offer it to.
+        match (transfer_buf, targets.as_slice()) {
+            (Some(buf), [origin]) => {
+                let transfer = js_sys::Array::of1(buf);
+                let _ = parent.post_message_with_transfer(&obj, origin, &transfer);
+            }
+            _ => {
+                for origin in &targets {
+                    let _ = parent.post_message(&obj, origin);
+                }
+            }
         }
     }
 }
@@ -436,7 +565,8 @@ pub fn report_unsaved_changes(active: bool) {
 #[cfg(test)]
 mod tests {
     use super::{
-        cad_save_format, is_valid_host_origin, push_bounded, push_pending_save_in,
+        cad_save_format, is_valid_host_origin, parse_host_origins, push_bounded,
+        push_pending_save_in,
         sanitize_host_filename, saved_label_from_ack, search_has_flag, take_pending_save_in,
         PendingSave, MAX_HOST_QUEUE,
     };
@@ -448,6 +578,23 @@ mod tests {
         assert!(!is_valid_host_origin("null"));
         assert!(is_valid_host_origin("https://cad.example.com"));
         assert!(is_valid_host_origin("http://127.0.0.1:8080"));
+    }
+
+    #[test]
+    fn host_origins_keep_only_exact_http_origins() {
+        assert_eq!(
+            parse_host_origins("https://portal.example.com, http://10.10.14.30:8080/"),
+            ["https://portal.example.com", "http://10.10.14.30:8080"]
+        );
+        assert_eq!(
+            parse_host_origins("https://a.example https://a.example"),
+            ["https://a.example"]
+        );
+        for refused in ["*", "null", "", "https://*.example.com", "portal.example.com",
+            "https://portal.example.com/app", "file:///tmp", "javascript:alert(1)"]
+        {
+            assert!(parse_host_origins(refused).is_empty(), "{refused}");
+        }
     }
 
     #[test]

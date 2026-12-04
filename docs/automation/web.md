@@ -101,10 +101,9 @@ window.openCadStudioSaveFile = (name, bytes) => {
 While it is defined, Save, Save As, the save-before-close prompt and the exports call it
 with the file name and the bytes, and no file picker opens. Without it nothing changes.
 
-## Embedding in a same-origin iframe (`?embed=1`)
+## Embedding in an iframe (`?embed=1`)
 
-Loading the app with `?embed=1` turns on a `postMessage` bridge for a parent page on the
-same origin, and the app stops using its own browser storage (recent files, autosave
+Loading the app with `?embed=1` turns on a `postMessage` bridge for the parent page, and the app stops using its own browser storage (recent files, autosave
 snapshots, the restored session, the service worker, `?file=` links). `window.ocsControl`
 stays off unless `&automation=1` is added too.
 
@@ -116,6 +115,7 @@ Messages from the parent carry `source: "opencadstudio-host"`, messages from the
 | `ocs:open` | `name`, `buffer` (ArrayBuffer), `readOnly` (default `true`) |
 | `ocs:request-save` | `format` (`"dwg"`/`"dxf"`, optional) |
 | `ocs:saved` | `ok`, `saveId`, `name`, `error` |
+| `ocs:control` | `id`, `request` (a control request, as an object or JSON text) |
 
 | App → parent | Fields |
 |---|---|
@@ -123,11 +123,55 @@ Messages from the parent carry `source: "opencadstudio-host"`, messages from the
 | `ocs:loaded` | `name` |
 | `ocs:dirty` | `dirty` |
 | `ocs:save` | `name`, `format`, `saveId`, `buffer` |
-| `ocs:error` | `code` (`open_failed`, `read_only`, `save_failed`, `host_save_failed`), `message` |
+| `ocs:control-reply` | `id`, `reply` |
+| `ocs:error` | `code` (`open_failed`, `read_only`, `save_failed`, `host_save_failed`, `control_disabled`, `invalid_control`, `queue_full`), `message` |
 
 A DWG/DXF save is sent as `ocs:save`; the drawing stays modified until the parent answers
 `ocs:saved` with `ok: true` and the same `saveId`, and only if nothing changed in between.
 Other exports still download (or go to `openCadStudioSaveFile`).
+
+### A parent page on another origin
+
+By default only a parent on the app's own origin is heard and answered. The deployment
+that serves the app can name further origins in its `index.html`:
+
+```html
+<meta name="ocs-embed-origins" content="https://portal.example.com http://10.10.14.30:8080" />
+```
+
+Entries are separated by spaces or commas and must be exact `http(s)://host[:port]`
+origins; a wildcard, a path or anything else is ignored. The parent addresses the app's
+origin and checks it on what it receives:
+
+```js
+const APP = 'https://cad.example.com';
+frame.contentWindow.postMessage(
+  { source: 'opencadstudio-host', type: 'ocs:open', name, buffer, readOnly: false },
+  APP, [buffer]);
+window.addEventListener('message', (e) => {
+  if (e.origin !== APP || e.source !== frame.contentWindow) return;
+  // e.data.type: ocs:ready, ocs:loaded, …
+});
+```
+
+The server must also let that page frame the app (no `X-Frame-Options: DENY`/`SAMEORIGIN`,
+and a `frame-ancestors` that includes it if a Content-Security-Policy is sent).
+
+### Control requests over the bridge
+
+A parent on another origin cannot reach `window.ocsControl` in the frame. With
+`?embed=1&automation=1` (`ocs:ready` then lists the `control` capability) it sends the
+same requests as messages:
+
+```js
+post({ type: 'ocs:control', id: 'r1', request: { op: 'state' } });
+// → { type: 'ocs:control-reply', id: 'r1', reply: { ok: true, … } }
+```
+
+`id` is the parent's own and comes back unchanged. Each request gets one reply; an
+`accepted` or `running` reply is followed up by the parent with `op: "operation"`, as
+`ocsControl.request` does. Without `automation=1` the request is answered with
+`ocs:error` `control_disabled`.
 
 ## Handing a drawing to a new tab (`?handoff=1`)
 

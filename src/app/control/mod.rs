@@ -61,8 +61,17 @@ static WEB_RESULTS: std::sync::Mutex<VecDeque<(String, Value)>> =
 #[cfg(target_arch = "wasm32")]
 static WEB_TICKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// Ticket prefix of a request the embedding page sent over `postMessage`;
+/// its reply goes back the same way instead of into the result queue.
+#[cfg(target_arch = "wasm32")]
+const HOST_TICKET: &str = "host:";
+
 #[cfg(target_arch = "wasm32")]
 fn web_store(id: String, value: Value) {
+    if let Some(host_id) = id.strip_prefix(HOST_TICKET) {
+        crate::io::host_bridge::emit_control_reply(host_id, &value.to_string());
+        return;
+    }
     let mut queue = WEB_RESULTS.lock().unwrap();
     queue.push_back((id, value));
     while queue.len() > 64 {
@@ -97,10 +106,18 @@ pub fn ocs_control_take(id: &str) -> Option<String> {
 
 #[cfg(target_arch = "wasm32")]
 pub(super) fn web_request() -> Option<Envelope> {
-    let (id, request) = WEB_QUEUE.lock().unwrap().pop_front()?;
+    if let Some((id, request)) = WEB_QUEUE.lock().unwrap().pop_front() {
+        return Some(Envelope {
+            request,
+            reply: Reply::Web(id),
+        });
+    }
+    let (id, text) = crate::io::host_bridge::take_control()?;
+    let request = serde_json::from_str(&text)
+        .unwrap_or_else(|error| json!({"op":"invalid","parse_error":error.to_string()}));
     Some(Envelope {
         request,
-        reply: Reply::Web(id),
+        reply: Reply::Web(format!("{HOST_TICKET}{id}")),
     })
 }
 #[derive(Default)]
