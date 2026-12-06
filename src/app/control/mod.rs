@@ -556,7 +556,7 @@ pub(super) fn active_command_metadata(command: &dyn crate::command::CadCommand) 
     };
 
     json!({
-        "name":command.name(),
+        "name":command.reported_name(),
         "prompt":command.prompt(),
         "accepts":accepts,
         "input_example":input_example,
@@ -808,6 +808,7 @@ impl OpenCADStudio {
                 | "cad_get_blocks"
                 | "cad_extract_block_instances"
                 | "keytips"
+                | "design_center"
                 | "plugins"
                 | "plugin_panels"
         );
@@ -1181,6 +1182,7 @@ impl OpenCADStudio {
                     }
                 }
                 "grips" => self.control_grips(),
+                "design_center" => self.control_design_center(),
                 "keytips" => self
                     .ribbon
                     .keytips_json(req["detail"].as_str() == Some("full")),
@@ -1440,6 +1442,13 @@ impl OpenCADStudio {
                     .position(|t| Some(t.id) == req["document_id"].as_u64())
                     .ok_or_else(|| failure("document_closed", "Document absent"))?;
                 self.update(Message::Tab(TabMsg::Switch(i)))
+            }
+            // `"chain": false` runs one command per call, as the headless
+            // `run` does: words the command did not take are reported
+            // unconsumed instead of starting the next command. The MCP
+            // adapter sends it in managed mode (`ocs_mcp::mcp_managed`).
+            "run" if req["chain"].as_bool() == Some(false) => {
+                self.run_one_command_line(string(req, "cmd")?)
             }
             "run" => self.run_command_line(string(req, "cmd")?),
             "script_run" => self.control_script_run(req)?,
@@ -3530,11 +3539,6 @@ mod embed_image_tests;
 mod p1_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod save_tests;
-#[cfg(not(target_arch = "wasm32"))]
-pub(super) fn action_names() -> &'static [&'static str] {
-    actions::NAMES
-}
-
 pub(super) fn controlled_open_pending(app: &OpenCADStudio) -> bool {
     app.control
         .pending
@@ -3590,6 +3594,28 @@ mod tests {
         // The same request_id replays the cached response (no double fire).
         let replay = request(&mut app, payload);
         assert_eq!(replay, act, "replay returns the cached response");
+    }
+
+    /// `"chain": false` keeps a run to one command: words REGEN does not
+    /// take stay unconsumed instead of starting CIRCLE.
+    #[test]
+    fn run_without_chain_runs_one_command() {
+        let mut app = OpenCADStudio::new_for_test();
+        assert_eq!(request(&mut app, json!({"op":"new"}))["ok"], true);
+        let count =
+            |app: &OpenCADStudio| app.tabs[app.active_tab].scene.session.document.entities().count();
+        let one = request(
+            &mut app,
+            json!({"op":"run","cmd":"REGEN CIRCLE 0,0 5","chain":false}),
+        );
+        assert_eq!(count(&app), 0, "{one}");
+        assert_eq!(app.command_line.unconsumed, ["CIRCLE", "0,0", "5"]);
+        request(&mut app, json!({"op":"run","cmd":"REGEN CIRCLE 0,0 5"}));
+        assert_eq!(
+            count(&app),
+            1,
+            "a chained line still starts the next command"
+        );
     }
 
     #[test]
@@ -5939,7 +5965,7 @@ mod tests {
     #[test]
     fn external_change_modal_actions_are_automatable() {
         let mut app = OpenCADStudio::new_for_test();
-        let names = crate::app::automation_action_names();
+        let names = super::actions::NAMES;
         for name in [
             "external_change_reload",
             "external_change_overwrite",
@@ -6045,7 +6071,7 @@ mod tests {
     #[test]
     fn recovery_prompt_is_answerable_through_actions() {
         let mut app = OpenCADStudio::new_for_test();
-        assert!(crate::app::automation_action_names().contains(&"recovery_accept"));
+        assert!(super::actions::NAMES.contains(&"recovery_accept"));
         let reply = request(
             &mut app,
             json!({"op":"action","request_id":"accept-none","name":"recovery_accept"}),
@@ -6081,7 +6107,7 @@ mod tests {
             request(&mut app, json!({"op":"run","cmd":"LINE 0,0 10,0"}))["status"],
             "completed"
         );
-        let names = crate::app::automation_action_names();
+        let names = super::actions::NAMES;
         for name in ["dialog_ok", "dialog_discard", "dialog_cancel"] {
             assert!(names.contains(&name), "{name} should be listed");
         }
@@ -6241,7 +6267,11 @@ mod tests {
         assert_eq!(app.active_modal, Some(ModalKind::BlockDefinition));
         for value in [
             "name=ROBOT_BA_5",
-            "mode=delete",
+            "base_on_screen=1",
+            "base_x=2.5",
+            "base_y=7.125",
+            "base_z=0.5",
+            "mode=convert",
             "annotative=1",
             "scale_uniformly=1",
             "allow_exploding=0",
@@ -6266,6 +6296,26 @@ mod tests {
             .cloned();
         let record = record.expect("the definition was created through the bridge");
         assert_eq!(record.units, 4, "the unit was applied");
+        // The definition's own base point stays ZERO by contract; the picked
+        // base becomes the position of the convert-mode reference.
+        let placed_base = app.tabs[app.active_tab]
+            .scene
+            .session
+            .document
+            .entities()
+            .find_map(|entity| match entity {
+                document::EntityType::Insert(ins) if ins.block_name == "ROBOT_BA_5" => {
+                    Some(ins.insert_point)
+                }
+                _ => None,
+            })
+            .expect("convert mode placed a reference of the new definition");
+        assert!(
+            (placed_base.x - 2.5).abs() < 1e-9
+                && (placed_base.y - 7.125).abs() < 1e-9
+                && (placed_base.z - 0.5).abs() < 1e-9,
+            "the typed base point was applied: {placed_base:?}"
+        );
         assert_eq!(record.explodable, false, "allow_exploding=0 was applied");
         assert_eq!(record.scale_uniformly, true, "scale_uniformly was applied");
         assert!(
@@ -8430,6 +8480,151 @@ mod tests {
                 assert!((c.center.y - 5.0).abs() < 1e-6, "center={:?}", c.center);
             }
             other => panic!("expected Circle, got {other:?}"),
+        }
+    }
+
+    // The Design Center's content is exposed read-only through the control
+    // protocol, so a script can discover what the open window lists.
+    mod design_center_query_tests {
+        use super::*;
+
+        #[test]
+        fn design_center_query_reports_the_open_window() {
+            let mut app = OpenCADStudio::new_for_test();
+            assert_eq!(request(&mut app, json!({"op":"new"}))["status"], "completed");
+            let absent = request(&mut app, json!({"op":"design_center"}));
+            assert_eq!(absent["code"], "no_modal");
+
+            let opened = request(&mut app, json!({"op":"run","cmd":"ADCENTER"}));
+            assert_eq!(opened["ok"], true, "{opened}");
+            let view = request(&mut app, json!({"op":"design_center"}));
+            assert_eq!(view["ok"], true, "{view}");
+            assert!(view["sources"].as_array().is_some_and(|sources| !sources.is_empty()));
+            assert_eq!(view["kind"], "LAYER");
+            assert!(view["items"].as_array().is_some_and(|items| !items.is_empty()));
+        }
+    }
+
+    // Automation state reports the user-facing command name even when the
+    // shared object picker is answering that command's Select objects prompt.
+    mod picker_command_name_tests {
+        use super::*;
+        use super::request;
+
+        #[test]
+        fn arraypolar_reports_arraypolar_in_automation_state() {
+            let mut app = OpenCADStudio::new_for_test();
+            assert_eq!(request(&mut app, json!({"op":"new"}))["status"], "completed");
+            let started = request(&mut app, json!({"op":"start","cmd":"ARRAYPOLAR"}));
+            assert_eq!(started["ok"], true, "{started}");
+            let state = request(&mut app, json!({"op":"state"}));
+            assert_eq!(
+                state["command"]["name"], "ARRAYPOLAR",
+                "state must name the command the client started: {state}"
+            );
+            assert_eq!(
+                state["command"]["prompt"], "ARRAYPOLAR  Select objects:",
+                "{state}"
+            );
+        }
+    }
+
+    // The bridge sysvar reader exposes the drawing settings the tutorial uses:
+    // drafting toggles, unit formats and dimension-style variables.
+    mod sysvar_read_tests {
+        use super::*;
+        use super::request;
+
+        #[test]
+        fn tutorial_sysvars_are_readable_through_the_bridge() {
+            let mut app = OpenCADStudio::new_for_test();
+            assert_eq!(request(&mut app, json!({"op":"new"}))["status"], "completed");
+            let names = [
+                "orthomode", "attdia", "attreq", "attmode", "dimassoc",
+                "measurement", "lunits", "luprec", "aunits", "auprec",
+                "dimtxt", "dimasz", "dimexo", "dimscale", "psltscale",
+            ];
+            let r = request(&mut app, json!({"op":"sysvar","get":names}));
+            assert_eq!(r["ok"], true, "{r}");
+            let values = &r["result"]["values"];
+            for name in names {
+                assert!(
+                    values.get(name).is_some(),
+                    "{name} must be readable: {values}"
+                );
+            }
+        }
+    }
+
+    // The drafting settings window can be opened directly from the control
+    // protocol, as the other modal dialogs can.
+    mod drafting_settings_action_tests {
+        use super::*;
+        use super::request;
+
+        #[test]
+        fn drafting_settings_action_opens_the_modal() {
+            let mut app = OpenCADStudio::new_for_test();
+            assert_eq!(request(&mut app, json!({"op":"new"}))["status"], "completed");
+            let opened = request(&mut app, json!({"op":"action","name":"drafting_settings"}));
+            assert_eq!(opened["ok"], true, "{opened}");
+            let state = request(&mut app, json!({"op":"state"}));
+            assert_eq!(state["modal"], "DraftingSettings", "{state}");
+        }
+    }
+    // ATTEXT opens the attribute-extraction wizard on an unsaved drawing, where
+    // DATAEXTRACTION first asks the operator to save the drawing.
+    mod attext_unsaved_tests {
+        use super::*;
+        use super::request;
+        use crate::app::ModalKind;
+
+        #[test]
+        fn attext_opens_the_wizard_on_an_unsaved_drawing() {
+            let mut app = OpenCADStudio::new_for_test();
+            assert_eq!(request(&mut app, json!({"op":"new"}))["status"], "completed");
+            let started = request(&mut app, json!({"op":"run","cmd":"ATTEXT"}));
+            assert_eq!(started["ok"], true, "{started}");
+            let state = request(&mut app, json!({"op":"state"}));
+            assert_eq!(state["modal"], "DataExtraction", "{state}");
+            assert_ne!(app.active_modal, Some(ModalKind::DataExtractionUnsaved));
+        }
+    }
+
+    // LAYMCUR also uses the shared object picker when nothing is preselected;
+    // automation state must name LAYMCUR, not the internal SELECT picker.
+    mod laymcur_command_name_tests {
+        use super::*;
+        use super::request;
+
+        #[test]
+        fn laymcur_reports_laymcur_in_automation_state() {
+            let mut app = OpenCADStudio::new_for_test();
+            assert_eq!(request(&mut app, json!({"op":"new"}))["status"], "completed");
+            let started = request(&mut app, json!({"op":"start","cmd":"LAYMCUR"}));
+            assert_eq!(started["ok"], true, "{started}");
+            let state = request(&mut app, json!({"op":"state"}));
+            assert_eq!(
+                state["command"]["name"], "LAYMCUR",
+                "state must name the command the client started: {state}"
+            );
+        }
+    }
+
+    // MSLTSCALE is stored in the drawing's variable dictionary and is readable
+    // through the bridge sysvar op, like the other tutorial settings.
+    mod msltscale_sysvar_tests {
+        use super::*;
+        use super::request;
+
+        #[test]
+        fn msltscale_is_readable_and_reflects_the_drawing_value() {
+            let mut app = OpenCADStudio::new_for_test();
+            assert_eq!(request(&mut app, json!({"op":"new"}))["status"], "completed");
+            let r = request(&mut app, json!({"op":"sysvar","get":["msltscale"]}));
+            assert_eq!(r["ok"], true, "{r}");
+            let value = &r["result"]["values"]["msltscale"];
+            assert!(value == 0 || value == 1, "unexpected MSLTSCALE: {value}");
         }
     }
 }

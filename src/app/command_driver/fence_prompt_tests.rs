@@ -356,3 +356,215 @@ fn a_path_button_at_a_clicked_box_starts_from_the_clicked_point() {
     assert!(selected(&app, crossing));
     assert!(!selected(&app, away));
 }
+
+#[test]
+fn stretch_cpolygon_wpolygon_fence_box_and_remove_work_end_to_end() {
+    // 1. CP polygon stretches only vertices inside the polygon.
+    let (mut app, inside, crossing, away) = drawing();
+    let _ = app.run_command_line("STRETCH");
+    feed(&mut app, "CP");
+    for pt in ["2,2", "10,2", "10,8", "2,8"] {
+        feed(&mut app, pt);
+    }
+    feed(&mut app, ""); // close polygon
+    feed(&mut app, ""); // end selection
+    feed(&mut app, "0,0");
+    feed(&mut app, "3,0");
+    assert!(app.tabs[app.active_tab].active_cmd.is_none());
+
+    let line_pts = |app: &OpenCADStudio, h: Handle| {
+        let document::EntityType::Line(l) = app.tabs[app.active_tab]
+            .scene.session.document
+            .get_entity(h)
+            .unwrap()
+        else {
+            panic!("line");
+        };
+        (l.start, l.end)
+    };
+    let (in_a, in_b) = line_pts(&app, inside);
+    assert_eq!(in_a, Vector3::new(7.0, 4.0, 0.0));
+    assert_eq!(in_b, Vector3::new(9.0, 6.0, 0.0));
+    let (cr_a, cr_b) = line_pts(&app, crossing);
+    assert_eq!(cr_a, Vector3::new(12.0, 5.0, 0.0)); // (9,5) was inside CP, moved by +3
+    assert_eq!(cr_b, Vector3::new(14.0, 5.0, 0.0)); // (14,5) was outside CP, stayed
+    let (aw_a, aw_b) = line_pts(&app, away);
+    assert_eq!(aw_a, Vector3::new(30.0, 30.0, 0.0));
+    assert_eq!(aw_b, Vector3::new(32.0, 30.0, 0.0));
+
+    // 2. WP polygon ignores `crossing` (partially outside) and stretches only `inside`.
+    let (mut app, inside, crossing, _) = drawing();
+    let _ = app.run_command_line("STRETCH");
+    feed(&mut app, "WP");
+    for pt in ["2,2", "10,2", "10,8", "2,8"] {
+        feed(&mut app, pt);
+    }
+    feed(&mut app, "");
+    feed(&mut app, "");
+    feed(&mut app, "0,0");
+    feed(&mut app, "0,2");
+    assert!(app.tabs[app.active_tab].active_cmd.is_none());
+    let (in_a, _) = line_pts(&app, inside);
+    assert_eq!(in_a, Vector3::new(4.0, 6.0, 0.0));
+    let (cr_a, _) = line_pts(&app, crossing);
+    assert_eq!(cr_a, Vector3::new(9.0, 5.0, 0.0));
+
+    // 3. F fence crosses `crossing` and moves the whole line.
+    let (mut app, inside, crossing, _) = drawing();
+    let _ = app.run_command_line("STRETCH");
+    feed(&mut app, "F");
+    feed(&mut app, "12,0");
+    feed(&mut app, "12,10");
+    feed(&mut app, "");
+    feed(&mut app, "");
+    feed(&mut app, "0,0");
+    feed(&mut app, "1,2");
+    assert!(app.tabs[app.active_tab].active_cmd.is_none());
+    let (cr_a, cr_b) = line_pts(&app, crossing);
+    assert_eq!(cr_a, Vector3::new(10.0, 7.0, 0.0));
+    assert_eq!(cr_b, Vector3::new(15.0, 7.0, 0.0));
+    let (in_a, _) = line_pts(&app, inside);
+    assert_eq!(in_a, Vector3::new(4.0, 4.0, 0.0));
+
+    // 4. BOX right-to-left (crossing) + Remove (R) fence removes one object before stretch.
+    let (mut app, inside, crossing, _) = drawing();
+    let _ = app.run_command_line("STRETCH");
+    feed(&mut app, "BOX");
+    feed(&mut app, "11,7");
+    feed(&mut app, "3,3"); // right-to-left => crossing
+    feed(&mut app, "R");
+    feed(&mut app, "F");
+    feed(&mut app, "12,0");
+    feed(&mut app, "12,10");
+    feed(&mut app, ""); // finish fence
+    feed(&mut app, ""); // finish selection
+    feed(&mut app, "0,0");
+    feed(&mut app, "2,0");
+    assert!(app.tabs[app.active_tab].active_cmd.is_none());
+    let (in_a, _) = line_pts(&app, inside);
+    assert_eq!(in_a, Vector3::new(6.0, 4.0, 0.0));
+    let (cr_a, _) = line_pts(&app, crossing);
+    assert_eq!(
+        cr_a,
+        Vector3::new(9.0, 5.0, 0.0),
+        "removed crossing line stayed"
+    );
+}
+
+#[test]
+fn stretch_window_and_left_to_right_box_only_move_fully_enclosed_objects() {
+    // A user types W or draws a left-to-right BOX: only objects entirely
+    // inside are selected, so the crossing line stays put.
+    for keyword in ["W", "BOX"] {
+        let (mut app, inside, crossing, away) = drawing();
+        let _ = app.run_command_line("STRETCH");
+        feed(&mut app, keyword);
+        feed(&mut app, "3,3");
+        feed(&mut app, "7,7");
+        feed(&mut app, ""); // end selection
+        feed(&mut app, "0,0");
+        feed(&mut app, "1,0");
+        assert!(
+            app.tabs[app.active_tab].active_cmd.is_none(),
+            "{keyword}: {}",
+            history(&app)
+        );
+
+        let line_pts = |app: &OpenCADStudio, h: Handle| {
+            let document::EntityType::Line(l) = app.tabs[app.active_tab]
+                .scene.session.document
+                .get_entity(h)
+                .unwrap()
+            else {
+                panic!("line");
+            };
+            (l.start, l.end)
+        };
+        let (a, b) = line_pts(&app, inside);
+        assert_eq!(a, Vector3::new(5.0, 4.0, 0.0), "{keyword}");
+        assert_eq!(b, Vector3::new(7.0, 6.0, 0.0), "{keyword}");
+        let (cr_a, cr_b) = line_pts(&app, crossing);
+        assert_eq!(cr_a, Vector3::new(9.0, 5.0, 0.0), "{keyword}");
+        assert_eq!(cr_b, Vector3::new(14.0, 5.0, 0.0), "{keyword}");
+        let (aw_a, _) = line_pts(&app, away);
+        assert_eq!(aw_a, Vector3::new(30.0, 30.0, 0.0), "{keyword}");
+    }
+}
+
+#[test]
+fn stretch_remove_then_add_reinstates_the_objects() {
+    // R (remove) followed by A (add) must put the whole selection back, so the
+    // rigid preselection moves every object again.
+    let (mut app, inside, crossing, away) = drawing();
+    let _ = app.run_command_line("STRETCH");
+    feed(&mut app, "ALL");
+    feed(&mut app, "R");
+    feed(&mut app, "ALL"); // empty the set
+    feed(&mut app, "A");
+    feed(&mut app, "ALL"); // put it back
+    feed(&mut app, ""); // continue
+    feed(&mut app, "0,0");
+    feed(&mut app, "1,1");
+    assert!(
+        app.tabs[app.active_tab].active_cmd.is_none(),
+        "{}",
+        history(&app)
+    );
+
+    let line_pts = |app: &OpenCADStudio, h: Handle| {
+        let document::EntityType::Line(l) = app.tabs[app.active_tab]
+            .scene.session.document
+            .get_entity(h)
+            .unwrap()
+        else {
+            panic!("line");
+        };
+        (l.start, l.end)
+    };
+    let (a, b) = line_pts(&app, inside);
+    assert_eq!(a, Vector3::new(5.0, 5.0, 0.0));
+    assert_eq!(b, Vector3::new(7.0, 7.0, 0.0));
+    let (a, b) = line_pts(&app, crossing);
+    assert_eq!(a, Vector3::new(10.0, 6.0, 0.0));
+    assert_eq!(b, Vector3::new(15.0, 6.0, 0.0));
+    let (a, b) = line_pts(&app, away);
+    assert_eq!(a, Vector3::new(31.0, 31.0, 0.0));
+    assert_eq!(b, Vector3::new(33.0, 31.0, 0.0));
+}
+
+#[test]
+fn a_window_that_touches_no_vertex_changes_neither_dirty_nor_undo() {
+    // A crossing polygon around the middle of a line selects the line but
+    // contains none of its points, so STRETCH must be a no-op: no dirty mark,
+    // no undo entry.
+    let (mut app, _inside, crossing, _away) = drawing();
+    app.tabs[app.active_tab].dirty = false;
+    let undo_before = app.tabs[app.active_tab].history.undo_stack.len();
+    let _ = app.run_command_line("STRETCH");
+    feed(&mut app, "CP");
+    for pt in ["10.5,4.5", "11.5,4.5", "11.5,5.5", "10.5,5.5"] {
+        feed(&mut app, pt);
+    }
+    feed(&mut app, ""); // close polygon
+    feed(&mut app, ""); // continue
+    feed(&mut app, "0,0");
+    feed(&mut app, "1,0");
+    assert!(app.tabs[app.active_tab].active_cmd.is_none());
+    assert!(
+        !app.tabs[app.active_tab].dirty,
+        "a no-op must not mark dirty"
+    );
+    assert_eq!(
+        app.tabs[app.active_tab].history.undo_stack.len(),
+        undo_before,
+        "a no-op must not push an undo entry"
+    );
+    let document::EntityType::Line(l) = app.tabs[app.active_tab]
+        .scene.session.document
+        .get_entity(crossing)
+        .unwrap()
+    else {
+        panic!("line");
+    };
+    assert_eq!(l.start, Vector3::new(9.0, 5.0, 0.0));
+}

@@ -36,10 +36,13 @@ enum HatchBackend {
     Storage {
         resident: Vec<StorageHatchBatch>,
         preview: Vec<StorageHatchBatch>,
+        /// The selected fills, drawn into the halo mask only.
+        selection: Vec<StorageHatchBatch>,
     },
     Texture {
         resident: Vec<TextureHatch>,
         preview: Vec<TextureHatch>,
+        selection: Vec<TextureHatch>,
     },
 }
 
@@ -55,9 +58,10 @@ pub struct HatchGpu {
 impl HatchGpu {
     pub(super) fn gpu_bytes<'a>(&'a self, counter: &mut super::gpu_memory::ResourceCounter<'a>) -> u64 {
         match &self.backend {
-            HatchBackend::Storage { resident, preview } => resident
+            HatchBackend::Storage { resident, preview, selection } => resident
                 .iter()
                 .chain(preview)
+                .chain(selection)
                 .map(|batch| {
                     [
                         &batch.vertex_buffer,
@@ -73,9 +77,10 @@ impl HatchGpu {
                     .sum::<u64>()
                 })
                 .sum(),
-            HatchBackend::Texture { resident, preview } => resident
+            HatchBackend::Texture { resident, preview, selection } => resident
                 .iter()
                 .chain(preview)
+                .chain(selection)
                 .map(|batch| batch.gpu_bytes(counter))
                 .sum(),
         }
@@ -96,12 +101,12 @@ impl HatchGpu {
         } else {
             TextureHatch::bind_group_layout(device)
         };
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let pipeline_layout = crate::scene::pipeline::shared_pipeline_layout(device, &wgpu::PipelineLayoutDescriptor {
             label: Some("hatch.pipeline_layout"),
             bind_group_layouts: &[frame_bind_group_layout, &bind_group_layout].map(Some),
             immediate_size: 0,
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let shader = crate::scene::pipeline::shared_shader_module(device, wgpu::ShaderModuleDescriptor {
             label: Some(if uses_storage {
                 "hatch.storage.shader"
             } else {
@@ -124,7 +129,7 @@ impl HatchGpu {
                 texture::TextureHatchPlacement::layout(),
             ]
         };
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = crate::scene::pipeline::shared_render_pipeline(device, &wgpu::RenderPipelineDescriptor {
             label: Some(if uses_storage {
                 "hatch.storage.pipeline"
             } else {
@@ -175,10 +180,12 @@ impl HatchGpu {
             HatchBackendKind::Storage => HatchBackend::Storage {
                 resident: Vec::new(),
                 preview: Vec::new(),
+                selection: Vec::new(),
             },
             HatchBackendKind::Texture => HatchBackend::Texture {
                 resident: Vec::new(),
                 preview: Vec::new(),
+                selection: Vec::new(),
             },
         };
         Self {
@@ -199,13 +206,15 @@ impl HatchGpu {
     pub(super) fn clear(&mut self) {
         self.fill_meshes = storage::FillMeshCache::default();
         match &mut self.backend {
-            HatchBackend::Storage { resident, preview } => {
+            HatchBackend::Storage { resident, preview, selection } => {
                 resident.clear();
                 preview.clear();
+                selection.clear();
             }
-            HatchBackend::Texture { resident, preview } => {
+            HatchBackend::Texture { resident, preview, selection } => {
                 resident.clear();
                 preview.clear();
+                selection.clear();
             }
         }
     }
@@ -239,37 +248,81 @@ impl HatchGpu {
         }
     }
 
+    /// Show the resident fills `owner` uploaded (another viewport of the
+    /// same drawing). `false` when there is nothing to share this way.
+    pub fn share_resident_from(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        owner: &HatchGpu,
+    ) -> bool {
+        match (&mut self.backend, &owner.backend) {
+            (HatchBackend::Storage { resident, .. }, HatchBackend::Storage { resident: theirs, .. }) => {
+                *resident = theirs
+                    .iter()
+                    .map(|batch| batch.share_for_view(device, queue, &self.bind_group_layout))
+                    .collect();
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn upload_preview(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         hatches: &[HatchModel],
     ) {
+        self.upload_slot(device, queue, hatches, false);
+    }
+
+    /// The selected fills the halo mask draws (see `draw_selection`).
+    pub fn upload_selection(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        hatches: &[HatchModel],
+    ) {
+        self.upload_slot(device, queue, hatches, true);
+    }
+
+    pub fn has_selection(&self) -> bool {
+        match &self.backend {
+            HatchBackend::Storage { selection, .. } => !selection.is_empty(),
+            HatchBackend::Texture { selection, .. } => !selection.is_empty(),
+        }
+    }
+
+    fn upload_slot(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        hatches: &[HatchModel],
+        selected: bool,
+    ) {
+        let renderable: Vec<HatchModel> = hatches
+            .iter()
+            .filter(|hatch| hatch.boundary.len() >= 3)
+            .cloned()
+            .collect();
         match &mut self.backend {
-            HatchBackend::Storage { preview, .. } => {
-                let renderable: Vec<HatchModel> = hatches
-                    .iter()
-                    .filter(|hatch| hatch.boundary.len() >= 3)
-                    .cloned()
-                    .collect();
+            HatchBackend::Storage { preview, selection, .. } => {
                 // A throwaway cache: the small preview set must not evict the
                 // resident set's triangles.
-                *preview = StorageHatchBatch::build(
+                let built = StorageHatchBatch::build(
                     device,
                     queue,
                     &self.bind_group_layout,
                     &renderable,
                     &mut storage::FillMeshCache::default(),
                 );
+                *if selected { selection } else { preview } = built;
             }
-            HatchBackend::Texture { preview, .. } => {
-                let renderable: Vec<HatchModel> = hatches
-                    .iter()
-                    .filter(|hatch| hatch.boundary.len() >= 3)
-                    .cloned()
-                    .collect();
-                *preview =
+            HatchBackend::Texture { preview, selection, .. } => {
+                let built =
                     TextureHatch::from_models(device, queue, &renderable, &self.bind_group_layout);
+                *if selected { selection } else { preview } = built;
             }
         }
     }
@@ -315,7 +368,7 @@ impl HatchGpu {
         pass.set_bind_group(0, frame_bind_group, &[]);
         pass.set_stencil_reference(stencil_reference);
         match &self.backend {
-            HatchBackend::Storage { resident, preview } => {
+            HatchBackend::Storage { resident, preview, .. } => {
                 for batch in resident.iter().chain(preview) {
                     pass.set_bind_group(1, &batch.bind_group, &[]);
                     pass.set_vertex_buffer(0, batch.vertex_buffer.slice(..));
@@ -326,8 +379,42 @@ impl HatchGpu {
                     }
                 }
             }
-            HatchBackend::Texture { resident, preview } => {
+            HatchBackend::Texture { resident, preview, .. } => {
                 for hatch in resident.iter().chain(preview) {
+                    pass.set_bind_group(1, &hatch.bind_group, &[]);
+                    pass.set_vertex_buffer(0, hatch.vertex_buffer.slice(..));
+                    pass.set_vertex_buffer(1, hatch.placement_buffer.slice(..));
+                    pass.set_index_buffer(hatch.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..hatch.index_count, 0, 0..hatch.instance_count);
+                }
+            }
+        }
+    }
+
+    /// The selected fills alone, into the halo mask.
+    pub fn draw_selection<'pass>(
+        &'pass self,
+        pass: &mut wgpu::RenderPass<'pass>,
+        frame_bind_group: &'pass wgpu::BindGroup,
+        stencil_reference: u32,
+    ) {
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, frame_bind_group, &[]);
+        pass.set_stencil_reference(stencil_reference);
+        match &self.backend {
+            HatchBackend::Storage { selection, .. } => {
+                for batch in selection {
+                    pass.set_bind_group(1, &batch.bind_group, &[]);
+                    pass.set_vertex_buffer(0, batch.vertex_buffer.slice(..));
+                    pass.set_vertex_buffer(1, batch.placement_buffer.slice(..));
+                    pass.set_index_buffer(batch.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    for (indices, instances) in &batch.draws {
+                        pass.draw_indexed(indices.clone(), 0, instances.clone());
+                    }
+                }
+            }
+            HatchBackend::Texture { selection, .. } => {
+                for hatch in selection {
                     pass.set_bind_group(1, &hatch.bind_group, &[]);
                     pass.set_vertex_buffer(0, hatch.vertex_buffer.slice(..));
                     pass.set_vertex_buffer(1, hatch.placement_buffer.slice(..));

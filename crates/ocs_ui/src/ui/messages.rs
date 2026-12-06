@@ -836,6 +836,12 @@ impl ModalKind {
         }
     }
 
+    /// A question or notice: not resizable, its frame has only the close
+    /// button.
+    pub fn message_box(self) -> bool {
+        self.fixed_size() && self != ModalKind::TraverseAdjust
+    }
+
     /// A question or a notice: its window opens at the size of its content,
     /// whatever size was remembered, and cannot be made smaller (#3241):
     /// shrinking it clips the buttons.
@@ -855,6 +861,9 @@ impl ModalKind {
             | K::TableCellEntry
             | K::PdfPassword
             | K::PluginConsent
+            | K::TraverseNotice
+            | K::TraverseUnsaved
+            | K::TraverseAdjust
             | K::DataExtractionUnsaved => true,
             #[cfg(not(target_arch = "wasm32"))]
             K::FileInUse | K::ExternalChange => true,
@@ -2255,6 +2264,8 @@ pub enum FileImportMsg {
     ),
     /// ATTOUT text and the picked output file.
     AttOutSave(String, Option<std::path::PathBuf>),
+    /// OLEEXPORT bytes (native file bytes, optional CSV export bytes) and the picked output file.
+    OleExportSave(Vec<u8>, Option<Vec<u8>>, Option<std::path::PathBuf>),
     /// ATTIN file contents, `None` when the picker was cancelled.
     AttInPicked(Option<String>),
     /// Import from File (alignment points): the picked file's text.
@@ -2326,6 +2337,10 @@ pub enum BackgroundMsg {
     /// rasters: the drawing it was started for, that document's generation,
     /// and the rasters.
     UnderlayRastersDrawn(u64, u64, Box<crate::scene::ReseedDone>),
+    /// The end of the worker that drew a just-opened drawing's first sheet:
+    /// the drawing, that document's generation, what it built, and the
+    /// geometry and block epochs the copy it drew from was taken at.
+    SheetPrewarmed(Box<(u64, u64, crate::scene::PreparedSheet, u64, u64)>),
     PointCloudRead(crate::scene::model::point_cloud::ReadDone),
     /// The end of the worker that read an automation `embed_image` picture:
     /// the drawing it was started for, that document's generation, and the

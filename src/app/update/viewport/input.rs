@@ -101,7 +101,14 @@ impl OpenCADStudio {
 
     /// Apply the user's scroll navigation preference to either delta unit.
     pub(in crate::app) fn on_viewport_scroll(&mut self, delta: mouse::ScrollDelta) -> Task<Message> {
-        match scroll_intent(delta, self.prefs.touchpad_pan, self.keys.ctrl_down, self.keys.shift_down) {
+        let source = crate::input::trackpad::last_scroll_source();
+        match scroll_intent(
+            delta,
+            self.prefs.touchpad_pan,
+            self.keys.ctrl_down,
+            self.keys.shift_down,
+            source,
+        ) {
             ScrollIntent::Zoom { notches } => {
                 crate::perf::note_scroll_zoom();
                 let mut s = notches * crate::app::settings::zoom_notch_steps(self.prefs.zoom_factor);
@@ -677,6 +684,11 @@ impl OpenCADStudio {
             // the exact pick at the latest cursor position.
             return task;
         }
+        // The same while a tilted view's projected search is still being
+        // built: picking now would build it here (~350 ms on a large sheet).
+        if self.tabs[i].scene.projected_pick_pending(&all_wires) {
+            return Task::none();
+        }
         let hover_world = self.cursor_model_point(i, &edit_cam, p, bounds);
         let candidate_started = Instant::now();
         let hover_candidates = self.tabs[i].scene.interaction_hover_candidates_near(
@@ -876,6 +888,21 @@ impl OpenCADStudio {
                 }
             }
         }
+        // Ctrl held over a solid with no command running: the face or edge a
+        // Ctrl+click would pick glows, not the whole solid.
+        let part = (preview_enabled && self.keys.ctrl_down && self.tabs[i].active_cmd.is_none())
+            .then(|| self.tabs[i].scene.solid_click_hit_point(p, view_rot, eye, bounds))
+            .flatten()
+            .filter(|(handle, _)| {
+                matches!(
+                    self.tabs[i].scene.session.document.get_entity(*handle),
+                    Some(document::EntityType::Solid3D(_) | document::EntityType::Region(_) | document::EntityType::Surface(_))
+                )
+            });
+        self.tabs[i].scene.set_part_hover(part);
+        if part.is_some() {
+            hovered = None;
+        }
         if preview_enabled {
             self.tabs[i].scene.set_hover_highlight(hovered);
         } else {
@@ -1015,7 +1042,7 @@ impl OpenCADStudio {
         let document_generation = self.tabs[i].document_generation;
         let model_space = self.tabs[i].scene.interaction_base_space_for(&wires);
         #[cfg(not(target_arch = "wasm32"))]
-        let projected = self.tabs[i].scene.view_needs_projected_interaction();
+        let projected = self.tabs[i].scene.interaction_may_need_projection();
         Some(Task::perform(
             async move {
                 let started = iced::time::Instant::now();

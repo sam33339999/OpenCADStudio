@@ -333,7 +333,7 @@ pub fn set_insert_clip(
     filter.inverse_block_transform = inverse;
     filter.clip_bound_transform = Matrix4::identity();
     doc.objects
-        .insert(spatial, ObjectType::SpatialFilter(filter));
+        .insert(spatial, ObjectType::SpatialFilter(Box::new(filter)));
     match doc.objects.get_mut(&acad_filter) {
         Some(ObjectType::Dictionary(parent)) => parent.add_entry("SPATIAL", spatial),
         Some(ObjectType::DictionaryWithDefault(parent)) => {
@@ -471,7 +471,7 @@ pub fn clip_wires(wires: &mut Vec<WireModel>, poly: &[[f64; 2]]) {
     };
 
     for w in wires.iter_mut() {
-        let keep_marker = w.point_marker.map(|marker| {
+        let keep_marker = w.point_marker.as_deref().copied().map(|marker| {
             contains(
                 &boundary,
                 [marker.origin.x, marker.origin.y],
@@ -659,7 +659,7 @@ pub fn frame_wire(
         solid_normal: None,
         render_instance: None,
         dash_from_start: false,
-        name,
+        name: name.into(),
         color,
         selected,
         aci: 0,
@@ -1239,7 +1239,7 @@ mod tests {
         sf.handle = h_spatial;
         sf.display_enabled = true;
         sf.boundary_points = vec![Vector2::new(0.0, 0.0), Vector2::new(10.0, 10.0)];
-        doc.objects.insert(h_spatial, ObjectType::SpatialFilter(sf));
+        doc.objects.insert(h_spatial, ObjectType::SpatialFilter(Box::new(sf)));
 
         // Identity-transform insert (origin, unit scale, no rotation).
         let mut ins = Insert::new("BLK", Vector3::new(0.0, 0.0, 0.0));

@@ -1061,7 +1061,7 @@ fn resolve_xrefs_with_ifc_batch(
     ifc_sources: ifc_slice::ReadBatch,
 ) -> Vec<XrefInfo> {
     let mut result = Vec::new();
-    let ifc_views = ifc_slice::views(doc);
+    let ifc_views = ifc_slice::view_requests(doc);
     // Auto-resolve every xref — frustum + LOD culling keep GPU cost bounded.
     let mut xref_entries: Vec<(String, String, Handle)> = Vec::new();
     for br in doc.block_records.iter() {
@@ -1132,9 +1132,10 @@ fn resolve_xrefs_with_ifc_batch(
             let format = session
                 .and_then(|s| s.external_source(br_handle))
                 .map(|source| source.source.format());
-            let ifc_read = ifc_views
-                .get(&br_handle)
-                .map(|view| ifc_sources.read(&raw_path, base_dir, view));
+            let ifc_read = ifc_views.get(&br_handle).map(|view| match view {
+                Ok(view) => ifc_sources.read(&raw_path, base_dir, view),
+                Err(error) => ifc_slice::failed_read(&raw_path, base_dir, error),
+            });
             let mut read = if let Some(read) = ifc_read {
                 read
             } else if let Some(bytes) =
@@ -2439,6 +2440,30 @@ fn merge_source_entities(
     maps: &XrefSymbolMaps,
 ) -> (usize, HashMap<Handle, Handle>) {
     let source_ms_handle = source.header.model_space_block_handle;
+    // Clip objects are owned by occurrences, not by their block definition.
+    // Reuse the clipboard's object graph capture/remapping, retaining raw
+    // matrices and inversion records rather than recreating a planar boundary.
+    let clip_owners: Vec<_> = source
+        .entities()
+        .filter(|entity| {
+            matches!(entity, EntityType::Insert(_)) && entity.common().xdictionary_handle.is_some()
+        })
+        .cloned()
+        .collect();
+    let clips: Vec<_> =
+        ocs_session::clipboard::ClipboardDeps::capture_extension_objects(source, &clip_owners)
+            .into_iter()
+            .filter(|capture| {
+                capture.attribute_index.is_none()
+                    && capture.objects.iter().any(|(_, object)| {
+                        matches!(object, document::objects::ObjectType::SpatialFilter(_))
+                    })
+            })
+            .collect();
+    let clip_handles: HashSet<_> = clips
+        .iter()
+        .map(|capture| capture.src_entity_handle)
+        .collect();
     let mut entity_handle_map: HashMap<Handle, Handle> = HashMap::default();
     let mut unremapped = 0usize;
     for (old_h, mut entity) in ordered_source_entities(source) {
@@ -2461,10 +2486,35 @@ fn merge_source_entities(
             continue;
         };
         entity.common_mut().owner_handle = new_owner;
+        if clip_handles.contains(&old_h) {
+            // The source root is a foreign handle until its own graph is copied.
+            entity.common_mut().xdictionary_handle = None;
+        }
         // Clear the foreign handle so document assigns a new one.
         set_handle(&mut entity, Handle::NULL);
         if let Ok(new_h) = target.add_entity(entity) {
             entity_handle_map.insert(old_h, new_h);
+        }
+    }
+    let mut records: std::collections::HashMap<_, _> = maps
+        .br_handles
+        .iter()
+        .map(|(&old, &new)| (old, new))
+        .collect();
+    records.extend(entity_handle_map.iter().map(|(&old, &new)| (old, new)));
+    for capture in clips {
+        let Some(&owner) = entity_handle_map.get(&capture.src_entity_handle) else {
+            continue;
+        };
+        if let Some(root) = ocs_session::clipboard::kernel::recreate_ext_subtree(
+            target,
+            &capture,
+            Some(owner),
+            &records,
+        ) {
+            if let Some(entity) = target.get_entity_mut(owner) {
+                entity.common_mut().xdictionary_handle = Some(root);
+            }
         }
     }
     (unremapped, entity_handle_map)
@@ -2481,9 +2531,9 @@ fn set_handle(entity: &mut EntityType, h: Handle) {
     entity.common_mut().handle = h;
 }
 
+pub use crate::entities::xref_info::{XrefInfo, XrefStatus};
 /// Re-exported so CLI + tests share one derivation with the model.
 pub use crate::io::xref_model::child_key;
-pub use crate::entities::xref_info::{XrefInfo, XrefStatus};
 
 /// Unified reference list for the XREF manager.
 ///
@@ -6428,7 +6478,6 @@ mod web_registry_tests {
         }
         assert_eq!(std::fs::read(host.join(&n1)).unwrap(), b"first");
         assert_eq!(std::fs::read(host.join(&n2)).unwrap(), b"second");
-
 
         let _ = std::fs::remove_dir_all(&root);
     }

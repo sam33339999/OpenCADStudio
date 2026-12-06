@@ -16,10 +16,6 @@ pub(crate) mod alias;
 pub(crate) mod alt_code;
 mod automation;
 pub(crate) mod control;
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn automation_action_names() -> &'static [&'static str] {
-    control::action_names()
-}
 pub(crate) use ocs_prefs::config;
 #[cfg(not(target_arch = "wasm32"))]
 pub use automation::{export_headless, run_batch, serve};
@@ -63,6 +59,8 @@ mod insert_attributes;
 mod insert_attributes_tests;
 #[cfg(test)]
 mod insert_units_tests;
+#[cfg(test)]
+mod ifccad_instance_clip_tests;
 #[cfg(test)]
 mod work_count_tests;
 pub(crate) use command_driver::{copy_to_clipboard_kernel, paste_entities_kernel, PasteSpace};
@@ -114,6 +112,8 @@ mod linetype_manager_tests;
 mod measurement;
 mod model_ops;
 mod civil;
+#[cfg(test)]
+mod civil_tests;
 mod civil_packages;
 mod civil_query;
 mod meshing;
@@ -918,10 +918,22 @@ pub(crate) struct Palettes {
     pub(crate) points_menu: crate::ui::points_menu::PointsMenu,
     /// The civil Traverse Editor pallet.
     pub(crate) traverse: crate::ui::traverse_editor::TraverseEditor,
+    /// The other drawings' editors, by tab id, and the drawing `traverse`
+    /// belongs to (measured: each drawing has its own editor).
+    pub(crate) traverse_docs: std::collections::HashMap<u64, crate::ui::traverse_editor::TraverseEditor>,
+    pub(crate) traverse_owner: Option<u64>,
     /// Traverse Editor Settings while open.
     pub(crate) traverse_settings: Option<crate::ui::traverse_editor::SettingsWindow>,
     /// Why Load Balance Tool did not start, while shown.
-    pub(crate) traverse_notice: Option<String>,
+    /// (title, message, icon: 0 none, 1 warning, 2 information).
+    pub(crate) traverse_notice: Option<(&'static str, String, u8)>,
+    /// The traverse the adjustment window last had and its start, end and
+    /// closure points (measured: kept while the program runs).
+    pub(crate) traverse_adjust_last: Option<(String, [String; 3])>,
+    /// Where the Traverse Editor last floated (x, y, w, h).
+    pub(crate) traverse_float_at: Option<(f32, f32, f32, f32)>,
+    /// Drawing units a pixel when the editor's labels were last drawn.
+    pub(crate) traverse_labels_wpp: f64,
     /// The Traverse Adjustment window and its settings while open.
     pub(crate) traverse_adjust: Option<crate::ui::window::traverse_adjust::AdjustWindow>,
     pub(crate) traverse_adjust_settings: Option<crate::ui::window::traverse_adjust::AdjustSettingsWindow>,
@@ -1282,7 +1294,7 @@ pub(crate) struct ScriptRunner {
     /// The next row waits for an open or save to finish.
     pub(super) script_paused: bool,
     /// The user's commands whose rows are running, the outermost first.
-    pub(super) user_runs: Vec<commands::UserRun>,
+    pub(in crate::app) user_runs: Vec<commands::UserRun>,
     /// The next Escape is the runner's own, which ends TEXT after its row:
     /// the rows that follow stay.
     pub(super) escape_keeps_rows: bool,
@@ -2115,14 +2127,16 @@ pub(crate) struct OptionsDialog {
     options_child: Option<ModalKind>,
     /// The Options window's commit point (see `options_session`).
     options_saved: Option<options_session::OptionsSnapshot>,
-    /// Close was pressed with unapplied changes; the discard guard is up.
-    options_close_confirm: bool,
+    /// Restore Defaults was pressed; its confirmation is up.
+    options_restore_confirm: bool,
     /// The Options field behind `zoom_factor`. A text field is edited as
     /// text — cleared, half-typed — so the buffer is what the user sees and
     /// the value follows only once it parses.
     zoom_factor_input: String,
     /// Editable Options buffer for the crosshair colour.
     crosshair_color_input: String,
+    /// The search box above the Options pages.
+    search: String,
 }
 
 
@@ -2229,6 +2243,17 @@ pub(crate) struct GripEditing {
     /// glyphs can just be slid. A reshape grip (e.g. an MTEXT width handle) or an
     /// entity with wires re-tessellates instead so the preview stays exact.
     grip_text_slide: bool,
+    /// True when every dragged entity rides a group centre grip (a pure
+    /// translation of whole entities): each move then slides the drag-start
+    /// wires instead of re-tessellating every member (long MTEXT notes made
+    /// this hundreds of milliseconds per cursor move).
+    grip_rigid_translate: bool,
+    /// A rigid group drag whose members draw only as wires and glyphs: the
+    /// document is left at `grip_rigid_doc_world` while the preview slides,
+    /// so the cached base frame is reused on every move. Written once by
+    /// `flush_rigid_grip_drag` before the edit is placed.
+    grip_rigid_deferred: bool,
+    grip_rigid_doc_world: glam::DVec3,
 }
 
 
@@ -2758,9 +2783,14 @@ impl OpenCADStudio {
             palettes: Box::new(Palettes {
                 points_menu: Default::default(),
                 traverse: Default::default(),
+                traverse_docs: Default::default(),
+                traverse_owner: None,
                 traverse_settings: None,
                 traverse_notice: None,
                 traverse_adjust: None,
+                traverse_adjust_last: None,
+                traverse_float_at: None,
+                traverse_labels_wpp: 0.0,
                 traverse_adjust_settings: None,
                 graphic_attributes: Default::default(),
                 authoring_palette_tab: Default::default(),
@@ -3297,9 +3327,10 @@ impl OpenCADStudio {
                 options_parent: None,
                 options_child: None,
                 options_saved: None,
-                options_close_confirm: false,
+                options_restore_confirm: false,
                 zoom_factor_input: 60.to_string(),
                 crosshair_color_input: String::new(),
+                search: String::new(),
             }),
             modal_frame: ModalFrame {
                 modal_offset: iced::Vector::ZERO,
@@ -3336,6 +3367,9 @@ impl OpenCADStudio {
                 grip_reference_wires: Vec::new(),
                 grip_text_verts: Vec::new(),
                 grip_text_slide: false,
+                grip_rigid_translate: false,
+                grip_rigid_deferred: false,
+                grip_rigid_doc_world: glam::DVec3::ZERO,
             },
             scale_list: ScaleListDialog {
                 scale_popup_open: false,
@@ -3746,16 +3780,7 @@ impl OpenCADStudio {
                     value: value.clone(),
                     current_values: current_values.clone(),
                 };
-                if let Some(cmd) = self
-                    .tabs
-                    .get_mut(tab_idx)
-                    .and_then(|t| t.active_cmd.as_mut())
-                {
-                    let resp = cmd.dialog_command_mut().map_or(
-                        ocs_plugin_api::dialog::DialogActionResponse::None,
-                        |c| c.on_dialog_action(event),
-                    );
-                    let updates = cmd.plugin_command_mut().map_or(Vec::new(), |c| c.take_pending_panel_updates());
+                if let Some((resp, updates)) = self.run_dialog_action(tab_idx, event) {
                     (
                         Some(resp),
                         updates,

@@ -32,6 +32,44 @@ struct Uniforms {
 }
 @group(0) @binding(0) var<uniform> u: Uniforms;
 
+// The view's background as packed by `pack_adapt_bg` in view_tone.z
+// (1 + 0xRRGGBB, 0 for none), and a colour resolved against it by its
+// background rule: 1 swaps pure white and black by the background's
+// luminance, 2 paints the background, bits 8-15 fade toward it. One GPU copy of a wire set then draws
+// right under the Model and the sheet background alike.
+fn resolve_bg(color: vec4<f32>, rule_value: f32) -> vec4<f32> {
+    let rule = u32(rule_value);
+    if rule == 0u {
+        return color;
+    }
+    var rgb = color.rgb;
+    let packed = u32(u.view_tone.z);
+    if packed != 0u {
+        let p = packed - 1u;
+        let bg = vec3<f32>(f32((p >> 16u) & 255u), f32((p >> 8u) & 255u), f32(p & 255u)) / 255.0;
+        if (rule & 2u) != 0u {
+            return vec4<f32>(bg, 1.0);
+        }
+        if (rule & 1u) != 0u {
+            let luminance = dot(bg, vec3<f32>(0.299, 0.587, 0.114));
+            if all(rgb == vec3<f32>(1.0)) && luminance > 0.5 {
+                rgb = vec3<f32>(0.0);
+            } else if all(rgb == vec3<f32>(0.0)) && luminance <= 0.5 {
+                rgb = vec3<f32>(1.0);
+            }
+        }
+        // Bits 8-15: percent faded toward the background after adapting
+        // (locked layers, references), as `block_cache::fade` does.
+        let fade = f32(min((rule >> 8u) & 255u, 90u)) / 100.0;
+        rgb = mix(rgb, bg, fade);
+    }
+    // Bit 4: a shaded 3-D face, dimmed after adapting.
+    if (rule & 4u) != 0u {
+        rgb = rgb * 0.45;
+    }
+    return vec4<f32>(rgb, color.a);
+}
+
 // LINESMOOTHING off: a pixel is in the stroke or out of it, so a thin line
 // is one sharp pixel wide instead of shading its neighbours.
 fn line_coverage(c: f32) -> f32 {
@@ -73,7 +111,7 @@ struct VertexOut {
 // The selection pass widens highlighted lines by `highlight_widen` pixels;
 // every other pass uploads zero.
 fn resolve_hw(px_hw: f32) -> f32 {
-    return resolve_hw_base(px_hw) + u.highlight_widen * 0.5;
+    return resolve_hw_base(px_hw) + highlight_widen_px() * 0.5;
 }
 
 fn resolve_hw_base(px_hw: f32) -> f32 {
@@ -111,7 +149,7 @@ fn resolve_hw_base(px_hw: f32) -> f32 {
     let ratio = clamp(in.center_low.w, 1e-6, 1.0);
     let b = a * ratio;
 
-    let color = in.color;
+    let color = resolve_bg(in.color, in.params.w);
     let hw_px = resolve_hw(in.params.x);
     let pattern_length = in.params.y;
     let draw_depth = in.params.z;
@@ -211,7 +249,35 @@ fn closest_point_ellipse(p_in: vec2<f32>, ab: vec2<f32>) -> ClosestResult {
     return ClosestResult(q, full_t);
 }
 
+
+// The selection pass draws the halo mask: `highlight_widen` comes negative
+// there, -(widen + 1), and the mask draws dashed lines solid so the halo
+// runs on under their gaps. Every other pass uploads zero.
+fn halo_mask() -> bool {
+    return u.highlight_widen < 0.0;
+}
+
+fn highlight_widen_px() -> f32 {
+    return select(u.highlight_widen, -u.highlight_widen - 1.0, halo_mask());
+}
+
+// The halo mask's colour factor for the last fragment `in_dash` saw: a gap
+// of a dashed line comes at half its highlight colour, so the halo pass tells
+// it from a dash and paints over it (the base frame shows the background
+// there) in the same colour.
+var<private> halo_gap: f32 = 1.0;
+const HALO_GAP_ALPHA: f32 = 0.5;
+
 fn in_dash(dist: f32, pat_len: f32, p0: vec4<f32>, p1: vec4<f32>) -> bool {
+    let inside = in_dash_pattern(dist, pat_len, p0, p1);
+    if halo_mask() {
+        halo_gap = select(HALO_GAP_ALPHA, 1.0, inside);
+        return true;
+    }
+    return inside;
+}
+
+fn in_dash_pattern(dist: f32, pat_len: f32, p0: vec4<f32>, p1: vec4<f32>) -> bool {
     let elems = array<f32, 8>(p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w);
     var count = 0u;
     for (var i = 0u; i < 8u; i++) {
@@ -317,5 +383,5 @@ fn physical_per_logical(ndc: vec2<f32>) -> f32 {
     }
 
     let alpha = select(1.0, in.color.a, u.transparency_enable > 0.5) * alpha_cov;
-    return vec4<f32>(in.color.rgb, alpha);
+    return vec4<f32>(in.color.rgb * halo_gap, alpha);
 }

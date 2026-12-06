@@ -254,6 +254,17 @@ impl OpenCADStudio {
             Message::DocTab(msg) => self.update_doc_tab(msg),
             Message::Window(msg) => self.update_window(msg),
             Message::CommandInput(s) => {
+                // Keys typed faster than a redraw (a keyboard macro) reach the
+                // field computed on the text it last drew: keep the text the
+                // other keys already added and append only the new part.
+                let (s, merged) = self.command_line.merge_stale_input(s);
+                let cursor_to_end = if merged {
+                    iced::widget::operation::move_cursor_to_end(iced::widget::Id::new(
+                        crate::ui::command_line::CMD_INPUT_ID,
+                    ))
+                } else {
+                    Task::none()
+                };
                 // Space submits (acts like Enter) so a command advances
                 // token-by-token, matching CAD convention. A leading `>` switches
                 // to literal-space mode so an argument containing spaces (a text
@@ -295,6 +306,7 @@ impl OpenCADStudio {
                     self.command_line.input = s;
                     return Task::batch(vec![sweep, self.on_command_submit()]);
                 }
+                let sweep = Task::batch(vec![sweep, cursor_to_end]);
                 let live_input = s.clone();
                 self.command_line.input = live_input.clone();
                 let i = self.active_tab;
@@ -781,6 +793,29 @@ impl OpenCADStudio {
                 #[cfg(target_arch = "wasm32")]
                 if self.active_modal == Some(super::super::ModalKind::AutosaveRestore) {
                     return self.update(Message::Web(WebMsg::AutosaveDefer));
+                }
+                // Customize User Interface saves as it goes: closing it
+                // applies the Keyboard shortcuts rows too, without asking.
+                if self.active_modal == Some(super::super::ModalKind::RibbonCustomize)
+                    && self
+                        .menus
+                        .ribbon_customize
+                        .as_ref()
+                        .is_some_and(|state| state.keys_loaded)
+                    && self.shortcut_editor_dirty()
+                {
+                    self.finish_shortcut_editor();
+                }
+                // ... and the Command aliases rows, a half-typed new row left out.
+                if self.active_modal == Some(super::super::ModalKind::RibbonCustomize)
+                    && self
+                        .menus
+                        .ribbon_customize
+                        .as_ref()
+                        .is_some_and(|state| state.aliases_loaded)
+                    && self.alias_editor_dirty()
+                {
+                    self.apply_alias_editor_rows();
                 }
                 // Closing the shortcut editor with un-applied rows needs an
                 // explicit discard; a second close attempt (or the overlay's

@@ -227,6 +227,7 @@ impl OpenCADStudio {
                 .as_ref(),
             );
         }
+        let task = Task::batch([task, self.traverse_sync_tab()]);
         let settled = self.settle_tool_windows();
         #[cfg(not(target_arch = "wasm32"))]
         let settled = if self.present_next_docx_drop() {
@@ -377,13 +378,11 @@ impl OpenCADStudio {
                 self.windows.keyboard_tool = Some(kind);
             }
             None => {
-                // A new tool: cascade it from the ones already open, and back
-                // into its own window when it was in one when last closed.
-                let offset = if geometry.0 == Vector::ZERO {
-                    Vector::new(CASCADE * cascade, CASCADE * cascade)
-                } else {
-                    geometry.0
-                };
+                // A new tool: cascade it from the ones already open. The
+                // frame's geometry is not its own: it is that of the dialog
+                // it was opened from (swapped in for the message), so it is
+                // measured afresh and opens at its own size, not that one's.
+                let offset = Vector::new(CASCADE * cascade, CASCADE * cascade);
                 // Desktop: a dialog opens in a window of its own.
                 #[cfg(not(target_arch = "wasm32"))]
                 let wants_window = self.windows.main_window.is_some();
@@ -396,8 +395,8 @@ impl OpenCADStudio {
                     kind,
                     tab,
                     offset,
-                    resize: geometry.1,
-                    content_size: geometry.2,
+                    resize: Vector::ZERO,
+                    content_size: None,
                     #[cfg(not(target_arch = "wasm32"))]
                     window: None,
                     #[cfg(not(target_arch = "wasm32"))]
@@ -920,6 +919,9 @@ impl OpenCADStudio {
     /// answered them while modal.
     pub(crate) fn os_window_key(&mut self, id: iced::window::Id, key: String) -> Task<Message> {
         match window_content(&self.windows.os_windows, id) {
+            // A dialog's window takes its own keys only: Ctrl+A or F2 there
+            // must not reach the drawing's shortcuts.
+            Some(Detached::Tool(_)) if matches!(key.as_str(), "CTRL+A" | "F2") => Task::none(),
             Some(Detached::Tool(kind)) => {
                 self.on_tool_window_msg(kind, Message::Shortcut(ShortcutMsg::Pressed(key)))
             }
@@ -934,6 +936,20 @@ impl OpenCADStudio {
             Some(Detached::Panel(crate::ui::dock::PanelId::ExternalReferences)) => {
                 self.xref_manager_key(&key).unwrap_or_else(Task::none)
             }
+            // The Layer manager in a window of its own: its rows' keys, as
+            // when it is docked.
+            Some(Detached::Panel(crate::ui::dock::PanelId::Layers)) => match key.as_str() {
+                "ARROWUP" | "ARROWDOWN" | "SHIFT+ARROWUP" | "SHIFT+ARROWDOWN" => {
+                    self.layer_manager_arrow(key.ends_with("DOWN"), key.starts_with("SHIFT"));
+                    Task::none()
+                }
+                _ => {
+                    if key == "ESCAPE" && self.cancel_layer_manager_edit() {
+                        return Task::none();
+                    }
+                    self.layer_manager_key(&key).unwrap_or_else(Task::none)
+                }
+            },
             _ => Task::none(),
         }
     }
@@ -1107,8 +1123,9 @@ impl OpenCADStudio {
         for (kind, size, resize, opener) in tools {
             // Whole pixels and a little slack: text laid out a fraction
             // narrower than measured wraps a line lower.
-            let natural_w = size.width.ceil() + 2.0 * WINDOW_PAD + WINDOW_SLACK;
-            let natural_h = size.height.ceil() + 2.0 * WINDOW_PAD + WINDOW_SLACK;
+            let frame = window_frame(kind);
+            let natural_w = size.width.ceil() + frame;
+            let natural_h = size.height.ceil() + frame;
             let placement = self
                 .dock_ui.dock
                 .tool_windows
@@ -1182,13 +1199,24 @@ impl OpenCADStudio {
                 true,
                 kind.fixed_size(),
                 false,
+                kind != ModalKind::TraverseNotice,
             );
             if let Some(tool) = self.tool_ui.tool_windows.iter_mut().find(|tool| tool.kind == kind) {
                 tool.window = Some(id);
             }
             self.windows.os_windows
                 .push(OsWindow::new(id, Detached::Tool(kind), placement, opener));
-            tasks.push(open.chain(own_window(id, self.windows.main_window)));
+            // Restack once it is open: a window manager that keeps the focus
+            // on the window clicked (a pallet's, #4248) maps the dialog under
+            // it and sends no focus change that would restack them.
+            // Then in front of everything: a dialog opened from another
+            // dialog came up behind it (Options' Command Aliases, 1158e), and
+            // one opened as a status-bar menu closed left the main window
+            // behind other apps (Drafting Settings, Drawing Units).
+            let own = own_window(id, self.windows.main_window)
+                .chain(float_os_windows(&self.windows.os_windows, true, Some(id)))
+                .chain(bring_forward(self.windows.main_window, id));
+            tasks.push(if kind.message_box() { open.chain(own).chain(close_button_only(id)) } else { open.chain(own) });
         }
         let panels: Vec<(crate::ui::dock::PanelId, WindowPlacement)> = self
             .dock_ui.dock
@@ -1214,7 +1242,7 @@ impl OpenCADStudio {
                     h: h.max(PALLET_WINDOW_MIN_H),
                 };
             }
-            let (id, open) = open_window(placement, panel.title().to_string(), false, false, true);
+            let (id, open) = open_window(placement, panel.title().to_string(), false, false, true, true);
             self.windows.os_windows
                 .push(OsWindow::new(id, Detached::Panel(panel), placement, None));
             tasks.push(
@@ -1250,16 +1278,15 @@ impl OpenCADStudio {
                 let tool = self.tool_ui.tool_windows.iter().find(|tool| tool.kind == kind)?;
                 // The dialog grows with its window, past its natural size.
                 let natural = tool.content_size.unwrap_or(Size::ZERO);
+                let frame = window_frame(kind);
                 let extra = Vector::new(
-                    (window.placement.w - natural.width.ceil() - 2.0 * WINDOW_PAD - WINDOW_SLACK)
-                        .max(0.0),
-                    (window.placement.h - natural.height.ceil() - 2.0 * WINDOW_PAD - WINDOW_SLACK)
-                        .max(0.0),
+                    (window.placement.w - natural.width.ceil() - frame).max(0.0),
+                    (window.placement.h - natural.height.ceil() - frame).max(0.0),
                 );
                 let content = self.modal_content_for(kind, extra)?;
                 let body: Element<'_, Message> =
                     container(content.map(move |msg| Message::ToolWindow(kind, Box::new(msg))))
-                        .padding(WINDOW_PAD)
+                        .padding(if frame > 0.0 { WINDOW_PAD } else { 0.0 })
                         .center_x(Fill)
                         .into();
                 // The colour picker a dialog opened is drawn over that dialog.
@@ -1445,6 +1472,17 @@ const WINDOW_PAD: f32 = 10.0;
 #[cfg(not(target_arch = "wasm32"))]
 const WINDOW_SLACK: f32 = 8.0;
 
+/// What a dialog's window adds around its content: padding and slack, or
+/// nothing for the dialogs that draw their own edge to edge (Customize User
+/// Interface and Options fill their window like the approved prototypes).
+#[cfg(not(target_arch = "wasm32"))]
+fn window_frame(kind: ModalKind) -> f32 {
+    match kind {
+        ModalKind::RibbonCustomize | ModalKind::Options => 0.0,
+        _ => 2.0 * WINDOW_PAD + WINDOW_SLACK,
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn window_content(windows: &[OsWindow], id: iced::window::Id) -> Option<Detached> {
     windows
@@ -1478,16 +1516,20 @@ pub(crate) fn float_os_windows(
     // one after the other (a batch runs them in any order), openers before
     // the dialogs they opened (the order they were opened in), the focused
     // window last. Otherwise a dialog opened from Options could end up
-    // behind it (#3170).
-    let (last, rest): (Vec<_>, Vec<_>) = windows
+    // behind it (#3170). Dialogs stay above pallets: a window manager that
+    // keeps the focus on the pallet a dialog was opened from (the Layer
+    // manager's colour picker, #4248) must not raise the pallet over it.
+    let mut order: Vec<_> = windows
         .iter()
-        .map(|window| window.id)
-        .partition(|id| Some(*id) == focused);
-    rest.into_iter()
-        .chain(last)
-        .fold(Task::none(), |task, id| {
-            task.chain(iced::window::set_level(id, level))
+        .map(|window| {
+            let dialog = matches!(window.content, Detached::Tool(_));
+            ((dialog, Some(window.id) == focused), window.id)
         })
+        .collect();
+    order.sort_by_key(|(key, _)| *key);
+    order.into_iter().fold(Task::none(), |task, (_, id)| {
+        task.chain(iced::window::set_level(id, level))
+    })
 }
 
 /// Where the main window was last moved to (logical, its top-left corner).
@@ -1548,6 +1590,82 @@ fn own_window(id: iced::window::Id, owner: Option<iced::window::Id>) -> Task<Mes
         .discard()
 }
 
+/// Brings the app forward with dialog `id` on top (Windows): the main
+/// window is restored if it was minimised and put above other apps, then
+/// the dialog, which it owns, is raised and focused.
+#[cfg(target_os = "windows")]
+fn bring_forward(main: Option<iced::window::Id>, id: iced::window::Id) -> Task<Message> {
+    use iced::window::raw_window_handle::RawWindowHandle;
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    fn raise(window: &dyn iced::window::Window, restore: bool) {
+        let Ok(handle) = window.window_handle() else { return };
+        let RawWindowHandle::Win32(handle) = handle.as_raw() else { return };
+        let hwnd = handle.hwnd.get() as _;
+        // SAFETY: `hwnd` is a live window of this process.
+        unsafe {
+            if restore && wm::IsIconic(hwnd) != 0 {
+                wm::ShowWindow(hwnd, wm::SW_RESTORE);
+            }
+            wm::SetWindowPos(
+                hwnd,
+                wm::HWND_TOP,
+                0,
+                0,
+                0,
+                0,
+                wm::SWP_NOMOVE | wm::SWP_NOSIZE | wm::SWP_SHOWWINDOW,
+            );
+            if !restore {
+                wm::SetForegroundWindow(hwnd);
+            }
+        }
+    }
+    let main = match main {
+        Some(main) => iced::window::run(main, |window| raise(window, true)).discard(),
+        None => Task::none(),
+    };
+    main.chain(iced::window::run(id, |window| raise(window, false)).discard())
+        .chain(iced::window::gain_focus(id))
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "windows")))]
+fn bring_forward(_: Option<iced::window::Id>, id: iced::window::Id) -> Task<Message> {
+    iced::window::gain_focus(id)
+}
+
+/// A message box's frame keeps only its close button (Windows): no
+/// minimize or maximize, as the system's message boxes.
+#[cfg(target_os = "windows")]
+fn close_button_only(id: iced::window::Id) -> Task<Message> {
+    use iced::window::raw_window_handle::RawWindowHandle;
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    iced::window::run(id, |window| {
+        let Ok(handle) = window.window_handle() else { return };
+        let RawWindowHandle::Win32(handle) = handle.as_raw() else { return };
+        let hwnd = handle.hwnd.get() as _;
+        // SAFETY: `hwnd` is a live window of this process.
+        unsafe {
+            let style = wm::GetWindowLongPtrW(hwnd, wm::GWL_STYLE);
+            wm::SetWindowLongPtrW(hwnd, wm::GWL_STYLE, style & !((wm::WS_MINIMIZEBOX | wm::WS_MAXIMIZEBOX) as isize));
+            wm::SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                wm::SWP_NOMOVE | wm::SWP_NOSIZE | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE | wm::SWP_FRAMECHANGED,
+            );
+        }
+    })
+    .discard()
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "windows")))]
+fn close_button_only(_id: iced::window::Id) -> Task<Message> {
+    Task::none()
+}
+
 #[cfg(all(not(target_arch = "wasm32"), not(target_os = "windows")))]
 fn own_window(_id: iced::window::Id, _owner: Option<iced::window::Id>) -> Task<Message> {
     Task::none()
@@ -1600,6 +1718,7 @@ fn open_window(
     focus: bool,
     fixed: bool,
     own_title_bar: bool,
+    resizable: bool,
 ) -> (iced::window::Id, Task<Message>) {
     // The main window's scale is the best guess before the window exists;
     // `os_window_scale` puts it right once it knows its own.
@@ -1610,18 +1729,20 @@ fn open_window(
         iced::window::Position::Centered
     };
     let (id, open) = iced::window::open(iced::window::Settings {
-        size: Size::new(placement.w.max(240.0), placement.h.max(160.0)),
+        // A question is as tall as its content: no floor that leaves an
+        // empty band under its buttons.
+        size: Size::new(placement.w.max(240.0), placement.h.max(if fixed { 80.0 } else { 160.0 })),
         position,
         // A question opens at its content's size and cannot be made smaller,
         // so its buttons are never clipped (#3241). It can still be made
         // larger: where the content measured short of what it draws, its
         // buttons stay reachable (#3557).
         min_size: Some(if fixed {
-            Size::new(placement.w.max(240.0), placement.h.max(160.0))
+            Size::new(placement.w.max(240.0), placement.h.max(80.0))
         } else {
             Size::new(240.0, 160.0)
         }),
-        resizable: true,
+        resizable,
         // A pallet's window draws its own title bar (see
         // `pallet_window_frameless`).
         decorations: !(own_title_bar && pallet_window_frameless()),
@@ -1907,6 +2028,91 @@ pub(in crate::app) mod tests {
         assert_eq!(app.point_ui.point_mode_buf, Some(33));
         press(&mut app, Named::ArrowLeft);
         assert_eq!(app.point_ui.point_mode_buf, Some(32));
+    }
+
+    /// Queued and separately clicked closes must never raise the main window
+    /// while the next native question is opening.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn sequential_unsaved_questions_keep_keyboard_focus() {
+        use iced::event::Status;
+        use iced::keyboard::{key::NativeCode, key::Physical, Event, Key, Location, Modifiers};
+
+        for native in [false, true] {
+          for queued in [false, true] {
+            let mut app = OpenCADStudio::new_for_test();
+            let first = app.push_test_document();
+            let second = app.push_test_document();
+            for tab in &mut app.tabs {
+                if tab.id == first || tab.id == second {
+                    tab.dirty = true;
+                }
+            }
+            let main = iced::window::Id::unique();
+            if native {
+                app.windows.main_window = Some(main);
+            }
+            let open = if queued {
+                Message::DocTab(crate::ui::messages::DocTabMsg::CloseAll)
+            } else {
+                Message::Tab(TabMsg::Close(first))
+            };
+            let opening_targets = focus_targets(app.update_root(open));
+            if native {
+                assert!(!opening_targets.contains(&main), "opening must not race dialog focus");
+            }
+            let target = if native {
+                dialog_window(&mut app, ModalKind::Unsaved).id
+            } else {
+                main
+            };
+            let send_n = |app: &mut OpenCADStudio| {
+                let key = Key::Character("n".into());
+                let event = iced::Event::Keyboard(Event::KeyPressed {
+                    key: key.clone(), modified_key: key,
+                    physical_key: Physical::Unidentified(NativeCode::Unidentified),
+                    location: Location::Standard, modifiers: Modifiers::empty(),
+                    text: Some("n".into()), repeat: false,
+                });
+                let message = crate::app::view::window_event_with_context(
+                    event, Status::Ignored, target, target == main,
+                ).expect("key reaches listener");
+                focus_targets(app.update_root(message))
+            };
+            let targets = send_n(&mut app);
+            assert!(!app.tabs.iter().any(|tab| tab.id == first));
+            assert!(app.tabs.iter().any(|tab| tab.id == second));
+            if !queued {
+                assert!(!app.tool_open(ModalKind::Unsaved));
+                let targets = focus_targets(app.update_root(Message::Tab(TabMsg::Close(second))));
+                if native {
+                    assert!(!targets.contains(&main), "second independent close must not race focus");
+                }
+            }
+            assert!(app.tool_open(ModalKind::Unsaved));
+            if native {
+                if queued {
+                    assert!(!targets.contains(&main), "must not focus command window while the next prompt opens");
+                }
+                let new_target = dialog_window(&mut app, ModalKind::Unsaved).id;
+                let event = iced::Event::Keyboard(Event::KeyPressed {
+                    key: Key::Character("n".into()), modified_key: Key::Character("n".into()),
+                    physical_key: Physical::Unidentified(NativeCode::Unidentified),
+                    location: Location::Standard, modifiers: Modifiers::empty(),
+                    text: Some("n".into()), repeat: false,
+                });
+                let message = crate::app::view::window_event_with_context(
+                    event, Status::Ignored, new_target, false,
+                ).expect("key reaches next dialog");
+                let _ = app.update_root(message);
+            } else {
+                assert_eq!(app.windows.keyboard_tool, Some(ModalKind::Unsaved));
+                let _ = send_n(&mut app);
+            }
+            assert!(!app.tabs.iter().any(|tab| tab.id == second));
+            assert_eq!(app.command_line.input, "");
+          }
+        }
     }
 
     /// Real events traverse the listener and both kinds of tool window.

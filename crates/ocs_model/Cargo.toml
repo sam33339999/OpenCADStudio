@@ -25,7 +25,7 @@ glam = { version = "0.34", features = ["bytemuck"] }
 log = "0.4"
 i18n-embed-fl = "0.10"
 inventory = "0.3"
-document = { package = "opencaddocument", git = "https://github.com/HakanSeven12/opencaddocument.git", rev = "a2a1ce7b6464010f868db564fdd3225f0522b316", features = ["serde", "mline-pilot"] }
+document = { package = "opencaddocument", git = "https://github.com/HakanSeven12/opencaddocument.git", rev = "2b9c8db176d2c5145f3eebc1358a75ab90df0cd1", features = ["serde", "mline-pilot"] }
 ocs_geom = { path = "../ocs_geom" }
 ocs_solid = { path = "../ocs_solid" }
 flate2 = "1"
@@ -60,6 +60,7 @@ windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_UI_Window
 libc = "0.2"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon = "1"
 getrandom = "0.4"
 ocs_plugin_api = { path = "../ocs_plugin_api", features = ["host"] }
 proj4wkt = { version = "0.2", default-features = false }

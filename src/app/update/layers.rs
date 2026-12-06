@@ -11,6 +11,10 @@ use crate::ui::window::layer_translator::LayerTranslatorMsg;
 
 impl OpenCADStudio {
     pub(super) fn update_layer(&mut self, msg: LayerMsg) -> Task<Message> {
+        // A press on a selected row's linetype or lineweight keeps the
+        // selection after the release, so the value picked there goes to
+        // every selected layer (#236).
+        let narrow_on_release = matches!(msg, LayerMsg::Select(_));
         match msg {
             LayerMsg::FileRead(done) => self.finish_layer_file_read(*done),
             LayerMsg::ToggleVisible(name) => {
@@ -241,7 +245,7 @@ impl OpenCADStudio {
             LayerMsg::Delete => self.on_layer_delete(),
             LayerMsg::DeleteConfirm => self.on_layer_delete_confirm(),
             LayerMsg::SetCurrent => self.on_layer_set_current(),
-            LayerMsg::Select(name) => {
+            LayerMsg::Select(name) | LayerMsg::SelectToEdit(name) => {
                 let i = self.active_tab;
                 let Some(idx) = self.layer_panel_index(i, &name) else {
                     return Task::none();
@@ -255,6 +259,7 @@ impl OpenCADStudio {
                 // The press may become a drag onto a group in the tree.
                 panel.dragging = true;
                 panel.tree_focus = false;
+                panel.collapse_on_release = None;
                 if ctrl {
                     // Ctrl/Cmd-click toggles this row in the selection.
                     if let Some(pos) = panel.selected_multi.iter().position(|&x| x == idx) {
@@ -277,6 +282,10 @@ impl OpenCADStudio {
                     // combo (linetype / lineweight) on one of the selected rows
                     // keeps the selection and the edit stays bulk (#236).
                     panel.selected_multi = vec![idx];
+                } else if narrow_on_release && panel.selected_multi.len() > 1 {
+                    // A row of the multi-selection: the press may start a drag
+                    // of all of them, so the selection narrows on release.
+                    panel.collapse_on_release = Some(idx);
                 }
                 panel.selected = Some(idx);
                 panel.keys_active = true;
@@ -528,6 +537,9 @@ impl OpenCADStudio {
                 let panel = &mut self.tabs[i].layers;
                 panel.dragging = false;
                 panel.drag_over = None;
+                if let Some(idx) = panel.collapse_on_release.take() {
+                    panel.selected_multi = vec![idx];
+                }
                 Task::none()
             }
             LayerMsg::DragOver(group) => {
@@ -544,6 +556,7 @@ impl OpenCADStudio {
                 let dropped = panel.dragging;
                 panel.dragging = false;
                 panel.drag_over = None;
+                panel.collapse_on_release = None;
                 if dropped {
                     let layers = panel.selected_names();
                     if !layers.is_empty() {

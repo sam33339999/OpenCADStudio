@@ -16,7 +16,7 @@ Where the layers are going (crates, and the order of the work) is in [`TARGET.md
 | 3 tool contract and output | `command`, `plugin_catalog`, `output`, `loader` | What a command or an add-on package is; drawing output through the renderer (plot, print, PDF, SVG and DWF export); opening a drawing into the scene |
 | 4 tools | `modules`, `entity_creation` | The commands and ribbon tabs themselves |
 | 5 presentation | `ui`, `input` | Windows, widgets, input handling |
-| 6 app shell | `app`, `plugin`, `mcp`, `mcp_intent`, `mcp_ops`, `rest`, `cli`, `discussions`, `patreon`, `videos`, `model_tests`, `io_tests`, `scene_tests`, `commands_tests`, `ui_tests` | The application and its front doors; the tests of the drawing model and of the file code that need the scene, the scene tests that drive commands or tools, the command tests that need the whole registry, and the UI tests that drive the application |
+| 6 app shell | `app`, `plugin`, `mcp`, `mcp_http`, `mcp_intent`, `mcp_ops`, `rest`, `cli`, `discussions`, `patreon`, `videos`, `model_tests`, `io_tests`, `scene_tests`, `commands_tests`, `ui_tests` | The application and its front doors; the tests of the drawing model and of the file code that need the scene, the scene tests that drive commands or tools, the command tests that need the whole registry, and the UI tests that drive the application |
 
 The rule of thumb: code that many things depend on sits low and changes rarely; code that changes often sits high, and nothing depends on it.
 
@@ -31,11 +31,12 @@ Each workspace crate has a layer too. A crate may depend on the crates of a lowe
 | 2 | `ocs_io`, `ocs_session`, `ocs_render` |
 | 3 | `ocs_commands` |
 | 5 | `ocs_ui` |
-| 6 | `ocs_prefs`, `ocs_web_worker`, `dwg-thumbnailer-win` |
+| 6 | `ocs_prefs`, `ocs_web_worker`, `dwg-thumbnailer-win`, `ocs_mcp` |
 
 The crates [`TARGET.md`](TARGET.md) plans are in `CRATES`; the others are in `OTHER_CRATES`. The same-layer pairs allowed are:
 
 - `ocs_render` uses `ocs_session`: rendering reads a session.
+- `ocs_io` uses `ocs_session`: source import reuses its document-only owned-object copy kernel to remap instance clip graphs. The session remains independent of file IO, rendering, commands and UI.
 - `ocs_base` uses `ocs_plugin_api`: the base sets the language of the plugin processes.
 - `ocs_solid` uses `ocs_geom`: solids are built on the geometry crate.
 - In tests only, `ocs_render` uses `ocs_io`: the renderer's tests save and reopen drawings.

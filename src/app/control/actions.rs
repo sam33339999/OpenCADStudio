@@ -125,143 +125,7 @@ pub(crate) fn property_json(p: &crate::scene::model::object::Property) -> Value 
     }
     row
 }
-pub(super) const NAMES: &[&str] = &[
-    "close_modal",
-    "recovery_accept",
-    "conversion_loss_save_anyway",
-    "conversion_loss_back",
-    // Native-only: the "changed outside" dialog does not exist in the web
-    // build, so neither does its action set.
-    #[cfg(not(target_arch = "wasm32"))]
-    "external_change_reload",
-    #[cfg(not(target_arch = "wasm32"))]
-    "external_change_overwrite",
-    #[cfg(not(target_arch = "wasm32"))]
-    "external_change_save_as",
-    #[cfg(not(target_arch = "wasm32"))]
-    "external_change_cancel",
-    "pdf_dialog_ok",
-    "txt2mtxt_settings",
-    "matchprop_settings",
-    "view_background",
-    "image_adjust",
-    "import_file_dialog",
-    "pdf_import_pick",
-    "pdf_import_dialog",
-    "dgn_import_dialog",
-    "tds_import_dialog",
-    "tds_material_dialog",
-    "tds_map_dialog",
-    "hatch_panel",
-    "hatch_boundary_warning",
-    "extraction_outdated",
-    "print_all",
-    "data_link_manager",
-    "data_extraction",
-    "refedit_dialog",
-    "pdf_password_dialog",
-    "dim_inspect_dialog",
-    "table_cell_dialog",
-    "table_cell_warning",
-    "table_cell_entry",
-    "hyperlink_dialog",
-    "object_scale_dialog",
-    "mleader_style_dialog",
-    "dimstyle_dialog",
-    "anno_scale_prompt",
-    "points_pallet",
-    "points_settings",
-    "points_tool_dialog",
-    "traverse_editor",
-    "traverse_adjust",
-    "surface_list_dialog",
-    "surface_dialog",
-    "surface_detail_dialog",
-    "mtext_dialog",
-    "text_style_dialog",
-    "scale_list_dialog",
-    "spell_dialog",
-    "find_replace_dialog",
-    "table_cell_tab",
-    "command_submit",
-    "command_type",
-    "pdf_shx_settings",
-    "pdf_layer_toggle",
-    "pc_manager_toggle",
-    "pc_manager",
-    "count_palette",
-    "blocks_palette",
-    "pdf_page_select",
-    "pc_colormap",
-    "pc_section",
-    "ribbon_tab",
-    "ribbon_dropdown",
-    // The open plugin dialog: `value=<control id>=<value>`, `button=<id>`,
-    // `submit` or `cancel` (see the arm).
-    "plugin_dialog",
-    // `value=<tab>/<button>`: click a ribbon button by the anchor or target
-    // `keytips` with `all` lists, whether it has a key tip code or not.
-    "ribbon_press",
-    "plugin_install",
-    "plugin_search",
-    "keytips",
-    "dialog_ok",
-    "dialog_answer",
-    // The attribute form's page steppers: `page=next|previous`.
-    "dialog_page",
-    "dialog_discard",
-    "dialog_cancel",
-    "block_def_dialog",
-    // The Write Block dialog's fields: `source=block|entire|objects`,
-    // `block=<name>`, `object_mode=retain|convert|delete`,
-    // `base_point=x,y[,z]`, `file=<path>` and `unit=<code|meters|mm|feet>`.
-    "wblock_dialog",
-    "table_insert_dialog",
-    "table_style_dialog",
-    "attdef_dialog",
-    // The enhanced attribute editor: `tab=attribute|text|properties`,
-    // `row=<n>`, `value=`, `style=`, `justify=`, `height=`, `rotation=`,
-    // `width=`, `oblique=`, `boundary=`, `backwards=0|1`, `upside_down=0|1`,
-    // `annotative=0|1`,
-    // `layer=`, `linetype=`, `color=`, `apply`, `ok`, `cancel`, `help`,
-    // `select_block`, `answer=save|discard|stay`, `dismiss`, `edit_value`,
-    // `insert_field`.
-    "attr_editor",
-    "field_dialog",
-    "attman_dialog",
-    "sheet_set",
-    "close_document",
-    "toggle_properties",
-    "toggle_layers",
-    "toggle_grid",
-    "toggle_snap",
-    "toggle_ortho",
-    "grip_menu_pick",
-    "mtext_insert",
-    "mtext_commit",
-    "mtext_cancel",
-    "text_input",
-    "text_commit",
-    "command_escape",
-    "layer_visible",
-    "layer_locked",
-    "layer_frozen",
-    "layer_current",
-    "view_home",
-    "zoom_extents",
-    "undo",
-    "redo",
-    "layout_switch",
-    "plot_printer",
-    "plot_commit",
-    "context_menu_customize",
-    // Viewport pointer events: `x` and `y` in viewport pixels.
-    "pointer_move",
-    "pointer_press",
-    "pointer_release",
-    "pointer_right_press",
-    "pointer_right_release",
-];
+pub(super) use ocs_commands::automation::ACTION_NAMES as NAMES;
 
 /// Parse the `at` placement point for `embed_image`: `[x,y]` or `[x,y,z]`.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1251,6 +1115,26 @@ impl OpenCADStudio {
         self.refresh_properties();
         json!({"ok":true,"sections":self.tabs[self.active_tab].properties.sections.iter().map(|s|json!({"title":s.title,"properties":s.props.iter().map(property_json).collect::<Vec<_>>()})).collect::<Vec<_>>()})
     }
+    /// Read-only view of the open Design Center: its source list, the current
+    /// content kind and the items/pick shown in the window.
+    pub(super) fn control_design_center(&self) -> Value {
+        use crate::ui::window::design_center::KINDS;
+        let Some(state) = self.dialogs.design_center.as_ref() else {
+            return failure("no_modal", "Design Center is not open");
+        };
+        json!({
+            "ok": true,
+            "sources": state.sources.iter().enumerate().map(|(index, (label, _))| json!({
+                "index": index,
+                "label": label,
+                "selected": index == state.source,
+            })).collect::<Vec<_>>(),
+            "kind": KINDS.get(state.kind).copied().unwrap_or(""),
+            "items": state.items,
+            "picked": state.picked,
+        })
+    }
+
     /// The grips of the current selection, as the viewport shows them.
     pub(super) fn control_grips(&self) -> Value {
         let tab = &self.tabs[self.active_tab];
@@ -1886,6 +1770,15 @@ impl OpenCADStudio {
                 "world":[world.x, world.y, world.z],
                 "dragging_grip":tab.active_grip.is_some(),
             }));
+        }
+        // The cursor rests: the rollover it would show after the dwell is
+        // picked now, while the modifier keys are still down.
+        if outcome.is_ok() && req["settle"].as_bool() == Some(true) {
+            if let Some(dwell) = self.pointer_pulses.hover_dwell.as_mut() {
+                dwell.last_move_at = iced::time::Instant::now()
+                    - std::time::Duration::from_millis(crate::app::HOVER_DWELL_MS as u64 + 1);
+                tasks.push(self.on_hover_dwell_tick());
+            }
         }
         (self.keys.ctrl_down, self.keys.shift_down) = saved;
         outcome?;
@@ -2651,8 +2544,8 @@ impl OpenCADStudio {
                 }
             }
             // The open Block Definition dialog: `name=…`, `open_in_editor=0|1`,
-            // `base_on_screen=0|1`, `objects_on_screen=0|1`, `create_empty`,
-            // `select_objects`.
+            // `base_on_screen=0|1`, `base_x=…`, `base_y=…`, `base_z=…`,
+            // `objects_on_screen=0|1`, `create_empty`, `select_objects`.
             "block_def_dialog" => {
                 if self.block_dialogs.block_definition.is_none() {
                     return Err(failure(
@@ -2667,6 +2560,12 @@ impl OpenCADStudio {
                     "name" => Message::BlockDef(BlockDefMsg::NameSelect(v.to_string())),
                     "open_in_editor" => Message::BlockDef(BlockDefMsg::OpenInEditor(on)),
                     "base_on_screen" => Message::BlockDef(BlockDefMsg::BaseOnScreen(on)),
+                    // A typed base coordinate is authoritative: the single
+                    // message clears the on-screen pick and stores the value
+                    // atomically, so field order no longer changes the result.
+                    "base_x" => Message::BlockDef(BlockDefMsg::BaseX(v.to_string())),
+                    "base_y" => Message::BlockDef(BlockDefMsg::BaseY(v.to_string())),
+                    "base_z" => Message::BlockDef(BlockDefMsg::BaseZ(v.to_string())),
                     "objects_on_screen" => Message::BlockDef(BlockDefMsg::ObjectsOnScreen(on)),
                     "create_empty" => Message::BlockDef(BlockDefMsg::CreateEmpty),
                     "select_objects" => Message::BlockDef(BlockDefMsg::SelectObjects),
@@ -4141,7 +4040,7 @@ impl OpenCADStudio {
             // The Traverse Editor pallet, one "key=value" per call: "new",
             // "open", "load" (Load from entity), "save", "save_as",
             // "balance", "balance_path=<file>" (its save to a new file),
-            // "balance_keep" (its save cancelled), "settings", "help",
+            // "balance_keep" (its save cancelled), "settings", "help", "close",
             // "open_path=<file>",
             // "save_path=<file>", "cell=<row>:<column>:<text>" (columns
             // side, occupied, angle, distance, radial, radius, delta,
@@ -4172,11 +4071,35 @@ impl OpenCADStudio {
                     "balance_path" => Message::Traverse(T::BalancePath(Some(value.into()))),
                     "balance_keep" => Message::Traverse(T::BalancePath(None)),
                     "settings" => Message::Traverse(T::Settings),
+                    "erase" => Message::Traverse(T::Erase),
                     "help" => Message::Traverse(T::Help),
+                    "dock" => Message::Traverse(T::Dock(match value {
+                        "bottom" => true,
+                        "float" => false,
+                        _ => return Err(bad()),
+                    })),
+                    "close" => Message::Dock(crate::ui::dock::DockMsg::Close(crate::ui::dock::PanelId::TraverseEditor)),
                     "open_path" => Message::Traverse(T::OpenPath(value.into())),
                     "save_path" => Message::Traverse(T::SavePath(value.into())),
                     "commit" => Message::Traverse(T::Commit),
                     "select" => Message::Traverse(T::Select(row(value)?)),
+                    // "focus=<row>:<cell>": the row selected and that cell open for editing.
+                    "focus" => {
+                        let (k, c) = value.split_once(':').ok_or_else(bad)?;
+                        let c = match c {
+                            "occupied" => Cell::Occupied,
+                            "angle" => Cell::Angle,
+                            "distance" => Cell::Distance,
+                            "radial" => Cell::Radial,
+                            "radius" => Cell::Radius,
+                            "delta" => Cell::Delta,
+                            "length" => Cell::Length,
+                            "name" => Cell::Name,
+                            "description" => Cell::Description,
+                            _ => return Err(bad()),
+                        };
+                        Message::Traverse(T::Focus(row(k)?, c))
+                    }
                     "pick" => Message::Traverse(T::PickPoint(row(value)?)),
                     "cell" => {
                         let mut it = value.splitn(3, ':');
@@ -4249,13 +4172,15 @@ impl OpenCADStudio {
                         })
                     }
                     "settings_ok" => Message::TraverseSettings(SM::Ok),
-                    "settings_cancel" => Message::CloseModal,
+                    "settings_cancel" => self.to_open_tool(crate::app::ModalKind::TraverseSettings, Message::CloseModal),
                     _ => return Err(bad()),
                 }
             }
             // Traverse Adjustment, one "key=value" per call: "source=<file>",
             // "start=|end=|closure=<point>" (typed and left),
-            // "pick=start|end|closure", "angular=on|off",
+            // "pick=start|end|closure", "observed=|closure_direction=<bearing
+            // or degrees>" (typed and left), "pick_direction=observed|closure",
+            // "angular=on|off",
             // "apply=Compass|Transit|Crandall|Grant Line", "row=<n>",
             // "report=<file>" (current method) or "report_all=<file>",
             // "apply_path=<file>" (Apply Adjustment), "settings", "done";
@@ -4279,11 +4204,11 @@ impl OpenCADStudio {
                     "closure" => Ok(F::Closure),
                     _ => Err(bad()),
                 };
-                if key.starts_with("settings") || matches!(key, "include" | "default" | "color" | "angular_color" | "curves") {
+                if key.starts_with("settings") || matches!(key, "include" | "default" | "color" | "angular_color" | "curves" | "extend_tangents") {
                     if key == "settings" {
                         Message::TraverseAdjust(A::Settings)
                     } else if key == "settings_cancel" {
-                        Message::CloseModal
+                        self.to_open_tool(crate::app::ModalKind::TraverseAdjustSettings, Message::CloseModal)
                     } else {
                         Message::TraverseAdjustSettings(match key {
                             "include" => {
@@ -4297,6 +4222,7 @@ impl OpenCADStudio {
                             }
                             "angular_color" => S::AngularColor(rgb(value)?),
                             "curves" => S::Curves(if value == "pi" { CurveMode::AtPi } else { CurveMode::AcrossChord }),
+                            "extend_tangents" => S::ExtendTangents(value == "on"),
                             "settings_ok" => S::Ok,
                             "settings_apply" => S::Apply,
                             _ => return Err(bad()),
@@ -4316,6 +4242,12 @@ impl OpenCADStudio {
                             Message::TraverseAdjust(A::Commit(f))
                         }
                         "pick" => Message::TraverseAdjust(A::Pick(field(value)?)),
+                        "observed" | "closure_direction" => {
+                            let set = if key == "observed" { A::Observed(value.to_string()) } else { A::ClosureDirection(value.to_string()) };
+                            let _ = self.on_traverse_adjust(set);
+                            Message::TraverseAdjust(A::CommitDirections)
+                        }
+                        "pick_direction" => Message::TraverseAdjust(A::PickDirection(value == "observed")),
                         "angular" => Message::TraverseAdjust(A::Angular(value == "on")),
                         "apply" => Message::TraverseAdjust(A::Apply(Method::ALL.into_iter().find(|m| m.name().eq_ignore_ascii_case(value)).ok_or_else(bad)?)),
                         "row" => Message::TraverseAdjust(A::SelectRow(value.parse().map_err(|_| bad())?)),
@@ -6109,6 +6041,7 @@ impl OpenCADStudio {
             "toggle_layers" => Message::Panels(PanelsMsg::ToggleLayers),
             "toggle_grid" => Message::StatusBar(StatusBarMsg::ToggleGrid),
             "toggle_snap" => Message::StatusBar(StatusBarMsg::ToggleSnapEnabled),
+            "drafting_settings" => Message::StatusBar(StatusBarMsg::ToggleSnapPopup),
             "toggle_ortho" => Message::StatusBar(StatusBarMsg::ToggleOrtho),
             // Choose an entry of the open multi-functional grip menu by its
             // position (0 = first), as a click on it does.
@@ -6214,8 +6147,30 @@ impl OpenCADStudio {
                 ))
             }
         };
+        // A dialog's message goes through its window as its buttons' do:
+        // after each message an open dialog parks as a tool window, and
+        // only a message routed to it closes its window.
+        let msg = match &msg {
+            Message::TraverseSettings(_) => self.to_open_tool(crate::app::ModalKind::TraverseSettings, msg),
+            Message::TraverseUnsaved(_) => self.to_open_tool(crate::app::ModalKind::TraverseUnsaved, msg),
+            // A file chosen for the window arrives from its file dialog,
+            // outside the window.
+            Message::TraverseAdjust(a) if !matches!(a, crate::ui::window::traverse_adjust::AdjustMsg::ApplyPath(_) | crate::ui::window::traverse_adjust::AdjustMsg::ReportPath(..) | crate::ui::window::traverse_adjust::AdjustMsg::SourcePath(_)) => self.to_open_tool(crate::app::ModalKind::TraverseAdjust, msg),
+            Message::TraverseAdjustSettings(_) => self.to_open_tool(crate::app::ModalKind::TraverseAdjustSettings, msg),
+            _ => msg,
+        };
         let task = self.update(msg);
         (self.keys.ctrl_down, self.keys.shift_down) = modifiers;
         Ok(task)
+    }
+
+    /// `m` sent through the window of dialog `kind` while it is open but
+    /// parked (not the active modal), as a click in that window is.
+    fn to_open_tool(&self, kind: crate::app::ModalKind, m: Message) -> Message {
+        if self.active_modal != Some(kind) && self.tool_open(kind) {
+            Message::ToolWindow(kind, Box::new(m))
+        } else {
+            m
+        }
     }
 }

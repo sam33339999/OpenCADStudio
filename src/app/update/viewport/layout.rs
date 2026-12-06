@@ -157,6 +157,12 @@ impl OpenCADStudio {
         // Cancel any pending rename and active viewport when switching.
         self.layout_ui.layout_rename_state = None;
         self.tabs[i].scene.session.active_viewport = None;
+        // Measure the model's extents while its fills and solids are the
+        // ones on screen, already built: on a sheet the same measure builds
+        // them again just for that (~150 ms before the sheet's first frame).
+        if going_to_paper && self.tabs[i].scene.session.current_layout == "Model" {
+            let _ = self.tabs[i].scene.model_space_extents();
+        }
         let perf_phase = Instant::now();
         self.tabs[i].scene.set_current_layout(name.clone());
         self.tabs[i].scene.session.deselect_all();
@@ -551,6 +557,7 @@ impl OpenCADStudio {
             // Nothing placed yet — the grip simply stays hot.
             return Task::none();
         }
+        self.flush_rigid_grip_drag();
         // A typed `<angle` holds for this placement only.
         self.keys.angle_override = None;
         if self.tabs[i].grip_copy {
@@ -611,6 +618,8 @@ impl OpenCADStudio {
             self.grip_edit.grip_reference_wires.clear();
             self.grip_edit.grip_text_verts = Vec::new();
             self.grip_edit.grip_text_slide = false;
+            self.grip_edit.grip_rigid_translate = false;
+            self.grip_edit.grip_rigid_deferred = false;
             for &handle in &handles {
                 self.tabs[i].scene.previews.preview_hidden.remove(&handle);
             }
@@ -755,6 +764,8 @@ impl OpenCADStudio {
         self.grip_edit.grip_reference_wires.clear();
         self.grip_edit.grip_text_verts = Vec::new();
         self.grip_edit.grip_text_slide = false;
+        self.grip_edit.grip_rigid_translate = false;
+        self.grip_edit.grip_rigid_deferred = false;
         for &handle in &handles {
             self.tabs[i].scene.previews.preview_hidden.remove(&handle);
         }

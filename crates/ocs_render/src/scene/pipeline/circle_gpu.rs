@@ -24,6 +24,9 @@ pub struct CircleInstance {
     pub params: [f32; 4],
     pub pat0: [f32; 4],
     pub pat1: [f32; 4],
+    /// `[bg_rule, 0, 0, 0]`: how the view's background resolves `color`
+    /// (`wire_gpu::bg_rule_of`).
+    pub extra: [f32; 4],
 }
 
 impl CircleInstance {
@@ -69,6 +72,11 @@ impl CircleInstance {
                 shader_location: 7,
                 format: wgpu::VertexFormat::Float32x4,
             },
+            wgpu::VertexAttribute {
+                offset: std::mem::offset_of!(CircleInstance, extra) as u64,
+                shader_location: 8,
+                format: wgpu::VertexFormat::Float32x4,
+            },
         ];
         wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<CircleInstance>() as u64,
@@ -96,7 +104,8 @@ impl CircleGpu {
             queue,
             label,
             instances,
-            wgpu::BufferUsages::VERTEX,
+            // COPY_SRC: a related viewport content copies it on the GPU.
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_SRC,
         );
         Self {
             instance_buffer,
@@ -113,16 +122,16 @@ pub fn create_pipelines(
     sample_count: u32,
     content_stencil: &wgpu::StencilState,
 ) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+    let shader = crate::scene::pipeline::shared_shader_module(device, wgpu::ShaderModuleDescriptor {
         label: Some("circle.wgsl"),
         source: wgpu::ShaderSource::Wgsl(draw_order_shader!("circle.wgsl").into()),
     });
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+    let layout = crate::scene::pipeline::shared_pipeline_layout(device, &wgpu::PipelineLayoutDescriptor {
         label: Some("circle.pipeline.layout"),
         bind_group_layouts: &[Some(frame_bgl)],
         immediate_size: 0,
     });
-    let circle_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let circle_pipeline = crate::scene::pipeline::shared_render_pipeline(device, &wgpu::RenderPipelineDescriptor {
         label: Some("circle.pipeline"),
         layout: Some(&layout),
         vertex: wgpu::VertexState {
@@ -160,7 +169,7 @@ pub fn create_pipelines(
         multiview_mask: None,
         cache: None,
     });
-    let circle_xray_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let circle_xray_pipeline = crate::scene::pipeline::shared_render_pipeline(device, &wgpu::RenderPipelineDescriptor {
         label: Some("circle_xray.pipeline"),
         layout: Some(&layout),
         vertex: wgpu::VertexState {
@@ -199,6 +208,53 @@ pub fn create_pipelines(
         cache: None,
     });
     (circle_pipeline, circle_xray_pipeline)
+}
+
+/// Sample-count-one, depth-free circle pipeline for the direct preview overlay
+/// drawn after the cached scene blit (a MOVE / COPY drag then never re-renders
+/// the whole drawing just because the preview holds circles).
+pub fn create_overlay_pipeline(
+    device: &wgpu::Device,
+    frame_bgl: &wgpu::BindGroupLayout,
+    color_format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    let shader = crate::scene::pipeline::shared_shader_module(device, wgpu::ShaderModuleDescriptor {
+        label: Some("circle.overlay.wgsl"),
+        source: wgpu::ShaderSource::Wgsl(draw_order_shader!("circle.wgsl").into()),
+    });
+    let layout = crate::scene::pipeline::shared_pipeline_layout(device, &wgpu::PipelineLayoutDescriptor {
+        label: Some("circle.overlay.pipeline.layout"),
+        bind_group_layouts: &[Some(frame_bgl)],
+        immediate_size: 0,
+    });
+    crate::scene::pipeline::shared_render_pipeline(device, &wgpu::RenderPipelineDescriptor {
+        label: Some("circle_preview_overlay.pipeline"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            buffers: &[CircleInstance::layout()],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: color_format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: super::over_meshes_options(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
 }
 
 /// Helper to extract an analytical circle or circular arc instance from a single `TangentGeom`.
@@ -297,6 +353,7 @@ pub fn extract_circle_instance_from_geom_indexed(
         (0.0, 0.0)
     };
 
+    let (color, bg_rule) = super::wire_gpu::bg_rule_of(wire, wire.color);
     Some(CircleInstance {
         center_high: ch,
         start_width,
@@ -306,10 +363,11 @@ pub fn extract_circle_instance_from_geom_indexed(
         start_angle,
         axis_y: [axis_y[0] as f32, axis_y[1] as f32, axis_y[2] as f32],
         end_angle,
-        color: wire.color,
+        color,
         params: [hw, wire.pattern_length, draw_depth, end_width],
         pat0,
         pat1,
+        extra: [bg_rule, 0.0, 0.0, 0.0],
     })
 }
 
@@ -428,7 +486,7 @@ mod tests {
 
     #[test]
     fn circle_instance_size_matches_stride() {
-        assert_eq!(std::mem::size_of::<CircleInstance>(), 128);
+        assert_eq!(std::mem::size_of::<CircleInstance>(), 144);
     }
 
     #[test]

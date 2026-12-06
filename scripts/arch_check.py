@@ -69,7 +69,8 @@ LAYERS = {
     # 5 presentation
     "ui": 5, "input": 5,
     # 6 the app shell and its front doors
-    "app": 6, "plugin": 6, "mcp": 6, "mcp_intent": 6, "mcp_ops": 6, "rest": 6, "cli": 6,
+    "app": 6, "plugin": 6, "mcp": 6, "mcp_http": 6, "mcp_intent": 6, "mcp_ops": 6, "rest": 6,
+    "cli": 6,
     "discussions": 6, "patreon": 6, "videos": 6,
     # the drawing model's tests that need the scene or the file code
     "model_tests": 6, "io_tests": 6, "scene_tests": 6, "commands_tests": 6, "ui_tests": 6,
@@ -108,13 +109,19 @@ CRATES = [
 OTHER_CRATES = {
     "ocs_plugin_api": 0, "ocs_geom": 0, "ocs_solid": 0, "ocs_constraints": 0, "ocs_expr": 0,
     "ocs_save": 0, "step-export": 0, "dwg-thumbnailer": 0,
-    "ocs_prefs": 6, "ocs_web_worker": 6, "dwg-thumbnailer-win": 6,
+    "ocs_prefs": 6, "ocs_web_worker": 6, "dwg-thumbnailer-win": 6, "ocs_mcp": 6,
 }
 
 # Same-layer crates a crate may use: rendering reads a session, the base sets
 # the language of the plugin processes, and solids are built on the geometry
-# crate.
-MAY_USE = {("ocs_render", "ocs_session"), ("ocs_base", "ocs_plugin_api"), ("ocs_solid", "ocs_geom")}
+# crate. File import reuses the session's document-only owned-object copy
+# kernel so imported instance clips share clipboard ownership/remap rules.
+MAY_USE = {
+    ("ocs_render", "ocs_session"),
+    ("ocs_io", "ocs_session"),
+    ("ocs_base", "ocs_plugin_api"),
+    ("ocs_solid", "ocs_geom"),
+}
 
 # Same-layer crates a crate's tests may use, as dev-dependencies that make
 # no cycle: the renderer's tests save and reopen drawings through the file

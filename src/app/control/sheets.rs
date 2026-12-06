@@ -281,12 +281,13 @@ impl OpenCADStudio {
         }
         if let Some(get) = req["get"].as_array() {
             let scene = &self.tabs[self.active_tab].scene;
+            let selection_cycling = self.selection_ui.selection_cycling;
             let mut values = serde_json::Map::new();
             for name in get {
                 let name = name.as_str().unwrap_or("");
                 values.insert(
                     name.to_ascii_lowercase(),
-                    read_sysvar(scene, name).ok_or_else(|| {
+                    read_sysvar(scene, name, selection_cycling).ok_or_else(|| {
                         failure(
                             "unknown_sysvar",
                             format!(
@@ -1208,6 +1209,23 @@ const READABLE_SYSVARS: &[&str] = &[
     "extmin",
     "filletrad",
     "insunits",
+    "orthomode",
+    "attdia",
+    "attreq",
+    "attmode",
+    "dimassoc",
+    "measurement",
+    "lunits",
+    "luprec",
+    "aunits",
+    "auprec",
+    "dimtxt",
+    "dimasz",
+    "dimexo",
+    "dimscale",
+    "psltscale",
+    "selectioncycling",
+    "msltscale",
     "ltscale",
     "mirrtext",
     "osmode",
@@ -1216,7 +1234,7 @@ const READABLE_SYSVARS: &[&str] = &[
     "textsize",
 ];
 
-fn read_sysvar(scene: &crate::scene::Scene, name: &str) -> Option<Value> {
+fn read_sysvar(scene: &crate::scene::Scene, name: &str, selection_cycling: i16) -> Option<Value> {
     let header = &scene.session.document.header;
     let value = match name.to_ascii_lowercase().as_str() {
         "ltscale" => json!(header.linetype_scale),
@@ -1227,6 +1245,23 @@ fn read_sysvar(scene: &crate::scene::Scene, name: &str) -> Option<Value> {
         "filletrad" => json!(header.fillet_radius),
         "mirrtext" => json!(i16::from(header.mirror_text)),
         "insunits" => json!(header.insertion_units),
+        "orthomode" => json!(i16::from(header.ortho_mode)),
+        "attdia" => json!(i16::from(header.attribute_dialog)),
+        "attreq" => json!(i16::from(header.attribute_request)),
+        "attmode" => json!(header.attribute_visibility),
+        "dimassoc" => json!(header.dimension_associativity),
+        "measurement" => json!(header.measurement),
+        "lunits" => json!(header.linear_unit_format),
+        "luprec" => json!(header.linear_unit_precision),
+        "aunits" => json!(header.angular_unit_format),
+        "auprec" => json!(header.angular_unit_precision),
+        "dimtxt" => json!(header.dim_text_height),
+        "dimasz" => json!(header.dim_arrow_size),
+        "dimexo" => json!(header.dim_ext_line_offset),
+        "dimscale" => json!(header.dim_scale),
+        "psltscale" => json!(i16::from(header.paper_space_linetype_scaling)),
+        "selectioncycling" => json!(selection_cycling),
+        "msltscale" => json!(i16::from(scene.model_linetype_scaling())),
         "osmode" => json!(header.object_snap_mode),
         "clayer" => json!(header.current_layer_name),
         "ctextstyle" => json!(header.current_text_style_name),

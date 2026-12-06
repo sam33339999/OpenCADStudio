@@ -610,6 +610,16 @@ pub(crate) fn window_event_with_context(
                 {
                     return Some(Message::OsWindow(OsWindowMsg::Key(win_id, value.to_ascii_uppercase())));
                 }
+                // Ctrl+A and F2 of a pallet's list (the Layer manager selects
+                // every row, renames the current one); a text field keeps them.
+                keyboard::Key::Character(ref value)
+                    if status == Status::Ignored
+                        && modifiers.command()
+                        && value.eq_ignore_ascii_case("a") =>
+                {
+                    "CTRL+A"
+                }
+                keyboard::Key::Named(keyboard::key::Named::F2) if status == Status::Ignored => "F2",
                 keyboard::Key::Named(keyboard::key::Named::Escape) => "ESCAPE",
                 keyboard::Key::Named(keyboard::key::Named::Enter) if status == Status::Ignored => {
                     "ENTER"
@@ -2745,6 +2755,35 @@ bg={bg_ms:.1}ms n={view_count}"
                 prompt,
                 tracking_hint,
             ))
+        } else if self.prefs.dyn_input
+            && self.prefs.command_line_hidden
+            && tab.scene.drawing_feedback_shown()
+            && (tab.active_cmd.is_some() || !self.command_line.input.is_empty())
+        {
+            // The command line is hidden (Ctrl+9): Dynamic Input stands in for
+            // it. A step without value boxes (a keyword, a selection, a name)
+            // shows its prompt at the cursor, and what is typed, a command
+            // name included, shows there too.
+            let prompt = tab.active_cmd.as_ref().map(|c| c.prompt()).unwrap_or_default();
+            let prompt = prompt
+                .lines()
+                .rev()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or("")
+                .trim();
+            let prompt = format!("{prompt} {}", self.command_line.input).trim().to_owned();
+            (!prompt.is_empty()).then(|| {
+                crate::ui::overlay::dynamic_input_overlay(
+                    tab.last_cursor_screen,
+                    None,
+                    None,
+                    None,
+                    tab.dyn_guide,
+                    Vec::new(),
+                    prompt,
+                    None,
+                )
+            })
         } else {
             None
         };
@@ -3819,7 +3858,12 @@ bg={bg_ms:.1}ms n={view_count}"
         } else {
             viewport
         };
+        // Under a pallet docked along the bottom the command bar has a band
+        // of its own below the drawing (`command_line_band`); one prompt
+        // line floats over the drawing's bottom.
+        let band = if !thumbnail_capture_clean && tab.dock_inset.is_some_and(|d| d.2 > 0.0) { self.command_line_band() } else { 0.0 };
         let command_line = self.command_line.view(
+            (band > 0.0).then_some(1),
             allow_autocomplete,
             dyn_capturing,
             &self.command_line_ui.history_content,
@@ -3832,6 +3876,11 @@ bg={bg_ms:.1}ms n={view_count}"
         let center: Element<'_, Message> = if thumbnail_capture_clean {
             center
         } else {
+            let center: Element<'_, Message> = if band > 0.0 {
+                column![center, iced::widget::Space::new().width(Fill).height(band)].width(Fill).height(Fill).into()
+            } else {
+                center
+            };
             // The command line floats over the bottom of the drawing area
             // between the docks (not over a docked pallet, #3367), on the
             // Start page as over a drawing, so no band runs under it.
@@ -3855,7 +3904,7 @@ bg={bg_ms:.1}ms n={view_count}"
                     .padding(iced::Padding {
                         top: 0.0,
                         right: (-2.0 * off.x).max(0.0),
-                        bottom: (2.0 - off.y).max(0.0),
+                        bottom: if band > 0.0 { 2.0 } else { (2.0 - off.y).max(0.0) },
                         left: (2.0 * off.x).max(0.0),
                     })
             };
@@ -3872,6 +3921,14 @@ bg={bg_ms:.1}ms n={view_count}"
             parts.push(e);
         }
         let center_stack: Element<'_, Message> = row(parts).width(Fill).height(Fill).into();
+        // A pallet docked along the bottom (the Traverse Editor) takes its
+        // height from the drawing: the drawing ends above it.
+        let bottom = tab.dock_inset.map_or(0.0, |d| d.2) - band;
+        let center_stack: Element<'_, Message> = if bottom > 0.0 {
+            iced::widget::column![center_stack, iced::widget::Space::new().width(Fill).height(bottom)].width(Fill).height(Fill).into()
+        } else {
+            center_stack
+        };
         // Floating pallets draw over the command line, so the bottom rows of
         // a tall one (Layer Manager with many layers) are not hidden by it.
         let center_stack = self.dock_overlay(center_stack, tab);
@@ -4711,9 +4768,9 @@ impl OpenCADStudio {
         let single_instance = crate::io::single_instance::subscribe().map(|v0| Message::FileOpen(FileOpenMsg::OpenExternal(v0)));
         #[cfg(target_arch = "wasm32")]
         let single_instance = Subscription::none();
-        // Drain plugin-to-host requests on a timer when any plugin is loaded.
-        // This lets long-lived plugin sessions (e.g. the Python REPL) mutate the
-        // host document without requiring a user-generated message.
+        // Bound the rate of plugin work on the main thread. An iced message
+        // redraws the window even if the queue was empty, so idle V4 runners
+        // only send a drain message when their reader or output pump signals.
         #[cfg(not(target_arch = "wasm32"))]
         let plugin_drain = if crate::plugin::external::with_manager(|mgr| !mgr.ids().is_empty()) {
             let interval = if self.plugins.plugin_dialog_state.is_some() {
@@ -4721,8 +4778,19 @@ impl OpenCADStudio {
             } else {
                 std::time::Duration::from_millis(100)
             };
-            every(interval)
-                .map(|_| Message::Platform(PlatformMsg::DrainPluginRequests))
+            let ticks = every(interval);
+            if self.plugins.plugin_restart_pending
+                || crate::plugin::external::with_manager(|mgr| mgr.has_legacy_runners())
+            {
+                // Wait for dialogs/commands to finish before a language
+                // restart, and keep checking liveness for legacy runners.
+                ticks.map(|_| Message::Platform(PlatformMsg::DrainPluginRequests))
+            } else {
+                ticks.filter_map(|_| {
+                    ocs_plugin_api::process::take_background_work()
+                        .then_some(Message::Platform(PlatformMsg::DrainPluginRequests))
+                })
+            }
         } else {
             Subscription::none()
         };

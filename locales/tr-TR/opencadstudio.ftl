@@ -342,6 +342,10 @@ options =
     .right-click-mode-shortcut-menu = Kısayol menüsü
     .right-click-mode-time-sensitive = Zamana duyarlı (kısa tık = Enter)
     .right-click-mode-enter-first = Önce Enter, ikinci tık = menü
+    .caption = OPTIONS
+    .unapplied = Unapplied changes
+    .restore-ask = Every setting goes back to its default. Your recent files stay. Nothing is saved until you press Apply or OK.
+    .restore-go = Restore
 
 command-line =
     .ready = Open CAD Studio hazır.
@@ -592,6 +596,10 @@ command-copy =
     .target = COPY  Hedef noktayı belirtin  [şimdiye kadar { $count } kopya | Dizi | Enter=tamam | temel { $x },{ $y }]:
     .displacement = COPY  Yer değiştirmeyi belirtin:
     .mode = COPY  Kopyalama modu seçin [Single/Multiple] <Multiple>:
+    .measure-distance = COPY  Enter the distance between copies:
+    .measure-target = COPY  Specify the point to copy towards, one copy every { $distance }  [base { $x },{ $y }]:
+    .divide-count = COPY  Enter the number of copies to divide the distance into:
+    .divide-target = COPY  Specify the point to divide into { $count } copies  [base { $x },{ $y }]:
 
 common =
     .dcdisplay-usage = Kullanım: DCDISPLAY [Göster|Gizle]
@@ -3101,6 +3109,7 @@ inquiry =
     .k-n = __ocs_fmt_0__: __ocs_fmt_1__
     .v = = __ocs_fmt_0__
     .addselected-creating-a-new-kind-is-not-support = ADDSELECTED: yeni bir __ocs_fmt_0__ oluşturulması desteklenmiyor.
+    .addselected-block-not-defined = ADDSELECTED: block "__ocs_fmt_0__" is not defined in this drawing.
     .addselected-selected-object-not-found = ADDSELECTED: seçilen nesne bulunamadı.
     .add-selected-drawing-a-new-kind-on-layer-layer = Seçileni Ekle: "__ocs_fmt_1__" katmanında yeni bir __ocs_fmt_0__ çiziliyor.
     .angle-angle = Açı = __ocs_arg_angle__°
@@ -3849,6 +3858,8 @@ modify =
     .displacement = Yer değiştirme
     .mode-keyword = Mod
     .array-keyword = Dizi
+    .measure-keyword = mEasure
+    .divide-keyword = dIvide
     .use-first-point-as-displacement = İlk noktayı yer değiştirme olarak kullan
     .offset-erase-source-object-after-offsetting = OFFSET  Ötelemeden sonra kaynak nesne silinsin mi? [Yes/No] <__ocs_arg_d__>:
     .offset-enter-layer-option-for-offset-objects = OFFSET  Ötelenen nesneler için katman seçeneğini girin [Current/Source] <__ocs_arg_d__>:
@@ -6170,6 +6181,7 @@ properties =
     .rasterimage = Raster Görüntü
     .reactor = Reaktör
     .records = Kayıtlar
+    .record-fields = Kayıt Alanları
     .reflection-map = Yansıma Dokusu
     .reflectivity = Yansıtıcılık
     .refraction = Kırılma
@@ -8022,6 +8034,10 @@ ole-props =
     .create-new = yeni nesne kendi uygulamasını gerektirir; Dosyadan Oluştur'u seçin.
     .preview-unavailable = Sayfa önizlemesi yok
     .open-package = Gömülü { $name } dosyası açılsın mı? Dosya türünün programında açılır ve bu bilgisayarda kod çalıştırabilir; yalnızca bu çizime güveniyorsanız açın. [Yes/No] <No>:
+    .ctx-open = OLE Nesnesini Aç
+    .ctx-export = OLE Nesnesini Dışa Aktar...
+    .ctx-to-table = OLE Nesnesini Tabloya Dönüştür
+    .erase-source = Kaynak OLE nesnesi silinsin mi? [Yes/No] <Yes>:
 docx-drop =
     .title = Word Belgesi Ekle
     .import = Sayfayı içe aktar
@@ -8068,6 +8084,7 @@ dgn-import =
     .nothing-to-import = DGN modelinde içe aktarılabilecek bir şey yok.
 
 ifc2plan =
+    .geometry-warning = Geometri uyarısı. Planı yine de oluşturabilirsiniz. Geometriyi kontrol edin; ayrıntılar komut geçmişinde.
     .reference-files = CAD and IFC files
     .web-source-registered = IFC kaynağı "{ $name }" sağlandı. Referanslarını güncellemek için XRELOAD komutunu çalıştırın.
     .title = IFC Kat Planı
@@ -9627,6 +9644,39 @@ ribbon-customize =
     .export-failed = Dışa aktarma başarısız: { $error }
     .imported = İçe aktarılan paneller: { $count }
     .import-failed = İçe aktarma başarısız, paneller değişmedi: { $error }
+    .customize = Özelleştir
+    .new = Yeni
+    .preview = Önizleme
+    .add-command = Komut ekle
+    .on-panel = Bu paneldeki komutlar
+    .my-command = Komutum
+    .built-in = Yerleşik
+    .edit = Düzenle
+    .delete = Sil
+    .remove = Kaldır
+    .ribbon-panels = Ribbon panels
+    .preview-empty = No commands yet
+    .preview-help = How the panel looks on the My Tools tab.
+    .add-help = Type a command name or alias. Built-in commands and your own commands are suggested as you type; Enter adds the first one.
+    .saved = All changes saved
+    .keys-unsaved = Shortcut changes not saved yet
+    .keys-reset-ask = Every key goes back to the shipped set. Keys you added or changed are lost.
+    .cancel = Cancel
+    .delete-panel-title = Delete panel
+    .delete-panel-ask = The panel "{ $name }" leaves the My Tools tab. Your commands on it stay.
+    .delete-command-title = Delete command
+    .delete-command-ask = The command leaves every panel and toolbar that holds it.
+    .keys-hint = Keys that start a command.
+    .keys-search = Search keys or commands
+    .aliases = Command aliases
+    .aliases-hint = Short names you type at the command line. Changes are saved as you type.
+    .aliases-search = Search aliases or commands
+    .aliases-reset-ask = Every alias goes back to the shipped set. Aliases you added or changed are lost.
+    .aliases-unsaved = Alias changes not saved yet
+    .add-alias = Add alias
+    .key = Key
+    .command = Command
+    .does = Does
 
 user-commands =
     .hint = Kendi komutlarınız. Değişiklikler hemen kaydedilir. Şeride Paneller bölümünden ekleyin.
@@ -9664,6 +9714,13 @@ user-commands =
     .picture-too-large = Resim { $pixels } × { $pixels } pikselden büyük.
     .picture-unreadable = Bu, okunabilen bir SVG, PNG veya BMP resmi değil.
     .picture-not-saved = Resim ayarlar klasörüne kopyalanamadı.
+    .search = Ara
+    .duplicate = Çoğalt
+    .on-panels = Panellerde: { $panels }
+    .no-panel = Henüz bir panelde değil
+    .name-help = What you type to start it. Letters, digits, _ and - only.
+    .label-help = Text under the picture on the ribbon. Empty = the name.
+    .tooltip-placeholder = Shown when you hover the button
 
 toolbar =
     .list = Araç çubukları (● gösteriliyor):
@@ -10915,6 +10972,13 @@ civil-cmd =
     .surf-dem-usgs = USGS DEM (*.dem)
     .surf-dem-tif = GEOTIFF (*.tif)
     .surf-dem-unreadable = DEM dosyası okunamadı: __ocs_fmt_0__
+    .importpoints-format = IMPORTPOINTS  Nokta dosyası biçimi [PNEZD/PENZD/PNEZ/PENZ/PNE/PEN/NEZ/ENZ] <PNEZD>:
+    .importpoints-unknown-format = Bilinmeyen nokta dosyası biçimi: __ocs_fmt_0__
+    .importpoints-filter = Nokta dosyaları (*.csv; *.txt)
+    .importpoints-title = Noktaları İçe Aktar
+    .importpoints-file-name = Nokta dosyası adını girin:
+    .importpoints-unreadable = Nokta dosyası okunamadı: __ocs_fmt_0__
+    .importpoints-done = IMPORTPOINTS: __ocs_fmt_0__ nokta oluşturuldu, __ocs_fmt_1__ satır atlandı.
     .surf-crop-first-polygon = İlk çokgen noktasını belirtin:
     .surf-crop-next-polygon = Sonraki çokgen noktasını belirtin veya [Geri al]:
     .surf-must-save = Bu komut kullanılmadan önce çizim kaydedilmelidir.
@@ -11021,7 +11085,7 @@ civil-cmd =
     .points-created = __ocs_fmt_0__ nokta oluşturuldu.
     .no-cogo-points = COGO noktası seçilmedi.
     .group-created = __ocs_fmt_0__ nokta grubu __ocs_fmt_1__ noktayla oluşturuldu.
-    .polyline-arcs = Yay içeren polyline'lardan henüz güzergah yapılamıyor.
+    .polyline-starts-arc = Güzergah bir yayla başlayamaz; polyline'ı düz bir segmentle başlatın.
     .polyline-not-xy = Polyline XY düzleminde değil.
     .select-line-or-polyline = Bir çizgi veya polyline seçin.
     .polyline-no-length = Polyline'ın uzunluğu yok.
@@ -11775,6 +11839,71 @@ traverse =
     .no-traverse-file-exists-and-cannot-load-traverse = Poligon dosyası yok, poligon dengeleme aracı yüklenemiyor
     .invoke-balance-tool-failed = Poligon dengeleme aracı başlatılamadı
     .current-traverse-has-less-than-3-sides = Geçerli poligonun 3'ten az kenarı var. Dengeleme gerekmiyor.
+    .pick-a-direction = Bir yön seçin:
+    .load-the-traverse-file = Poligon dosyasını yükleyin.
+    .arcs = Yaylar
+    .follow-row = Satırı izle
+    .unsaved = kaydedilmedi
+    .input-and-labels = GİRİŞ VE ETİKETLER
+    .erase-traverse-graphics-head = POLİGON GRAFİĞİNİ SİL
+    .direction-format = Yön biçimi
+    .direction-format-note = 45.3 → 45°30'00"
+    .label-scale = Etiket ölçeği
+    .label-scale-note = Çizgi uzunluğuna göre otomatik ayarla
+    .name-conflict = Ad çakışması
+    .name-conflict-note = Aynı numara ya da ad varsa
+    .create-a-new-point = Yeni nokta oluştur
+    .hidden-methods-note = Kapalı yöntem tabloda gösterilmez
+    .default-badge = ★ Varsayılan
+    .make-default = Varsayılan yap
+    .angular-balance-color = Açısal dengeleme rengi
+    .across-chord-note = Kiriş dengelenir, yay korunur
+    .at-pi-note = Teğetler PI'da kesişir
+    .angle-cells-note = Açı hücrelerine yazılan sayı
+    .side-label-size = Kenar etiketlerinin boyu
+    .scale-to-line-length = Çizgi boyuna göre ölçekle
+    .point-conflict = Nokta çakışması
+    .point-conflict-note = Numara ya da ad zaten varsa
+    .create-a-new-cogo-point = Yeni COGO noktası oluştur
+    .overwrite-existing = Var olanın üzerine yaz
+    .erase-graphics = Grafiği sil
+    .erase-graphics-note = Geçici çizim şu durumlarda silinsin
+    .new-traverse = Yeni poligon
+    .another-traverse-opened = Başka poligon açılınca
+    .loaded-from-entity = Nesneden yüklenince
+    .editor-closes = Düzenleyici kapanınca
+    .report-title = Poligon Dengeleme Raporu
+    .report-angular-on = Açısal dengeleme açık (geri bakış __ocs_fmt_0__, kapanış yönü __ocs_fmt_1__)
+    .report-angular-off = Açısal dengeleme kapalı
+    .report-client = Müşteri: __ocs_fmt_0__
+    .report-prepared-by = Hazırlayan: __ocs_fmt_0__
+    .report-applied-method = Uygulanan yöntem
+    .report-input = girdi __ocs_fmt_0__
+    .report-adjusted-traverse = Dengelenmiş poligon
+    .report-method-comparison = Yöntem karşılaştırması
+    .report-error = Hata
+    .report-sides-input-and = Kenarlar — Girdi ve __ocs_fmt_0__
+    .report-dx = ΔX
+    .report-dy = ΔY
+    .report-appendix-note = Ek A — Diğer yöntemlerin (__ocs_fmt_0__) kenar istatistikleri sonraki sayfada.
+    .report-appendix = Ek A — Diğer yöntemler
+    .traverse-head = POLİGON
+    .closure = Kapanış
+    .choose-the-method-to-apply = Uygulanacak yöntemi seçin
+    .show-all-methods = Tüm yöntemleri göster
+    .error-card = Hata __ocs_fmt_0__
+    .angular-area-card = Açısal __ocs_fmt_0__ · Alan __ocs_fmt_1__
+    .angular-note = __ocs_fmt_0__ · açısal __ocs_fmt_1__
+    .error-note = __ocs_fmt_0__ · hata __ocs_fmt_1__
+    .sides-all-methods = KENARLAR — TÜM YÖNTEMLER
+    .sides-input-and-compass = KENARLAR — GİRDİ VE PUSULA
+    .sides-input-and-transit = KENARLAR — GİRDİ VE TRANSIT
+    .sides-input-and-crandall = KENARLAR — GİRDİ VE CRANDALL
+    .sides-input-and-grant-line = KENARLAR — GİRDİ VE GRANT ÇİZGİSİ
+    .apply-compass = Pusula'yı Uygula
+    .apply-transit = Transit'i Uygula
+    .apply-crandall = Crandall'ı Uygula
+    .apply-grant-line = Grant Çizgisi'ni Uygula
     .traverse-editor-type-a-row-per-side-point-rows-s = Poligon Düzenleyici: her kenar için bir satır yazın; Nokta satırları poligonu bir koordinatta ya da COGO noktasında başlatır, çizgiler ve yaylar geri bakıştan saat yönünde döner, bir yön açısı (N45E) yönü doğrudan verir.
     .traverse-files = Poligon dosyaları
     .traverse2-files = Poligon2 dosyaları
@@ -11818,3 +11947,70 @@ traverse =
     .no-solution-found-arc-length-too-long = Çözüm bulunamadı: yay uzunluğu çok uzun
     .no-solution-found-arc-length-too-short = Çözüm bulunamadı: yay uzunluğu çok kısa
     .first-point-number = İlk nokta numarası
+
+cui-transfer =
+    .export-title = Export customizations
+    .import-title = Import customizations
+    .export-lead = Choose what goes into the file. Panels take the commands they use along.
+    .panels = Ribbon panels
+    .commands = My commands
+    .shortcuts = Keyboard shortcuts
+    .aliases = Command aliases
+    .shortcuts-hint = Only the keys you changed
+    .aliases-hint = Only your own aliases
+    .of = { $on } of { $all }
+    .used-by = used by { $panel }
+    .new = New
+    .same = Already have
+    .replaces = Replaces yours
+    .keeps = Keeps yours
+    .copy = Added as a copy
+    .pictures = Include command pictures
+    .pictures-hint = SVG/PNG files are stored inside the export.
+    .lisp-note = LISP files a command loads are not in the file: copy them yourself.
+    .conflict = When a name already exists
+    .conflict-hint = Applies to every item marked as changed.
+    .replace-mine = Replace mine
+    .keep-mine = Keep mine
+    .keep-both = Keep both (rename)
+    .other-file = Other file…
+    .cancel = Cancel
+    .export = Export…
+    .import = Import
+    .close = Close
+    .no-file-name = Picked file
+    .count-panels = { $count ->
+        [one] { $count } panel
+       *[other] { $count } panels
+    }
+    .count-commands = { $count ->
+        [one] { $count } command
+       *[other] { $count } commands
+    }
+    .count-shortcuts = { $count ->
+        [one] { $count } shortcut
+       *[other] { $count } shortcuts
+    }
+    .count-aliases = { $count ->
+        [one] { $count } alias
+       *[other] { $count } aliases
+    }
+    .count-pictures = { $count ->
+        [one] { $count } picture
+       *[other] { $count } pictures
+    }
+    .nothing = Nothing chosen
+    .nothing-to-import = Nothing to import
+    .adds = Adds { $count }
+    .replaces-count = replaces { $count }
+    .copies-count = copies { $count }
+    .keeps-count = keeps { $count } of yours
+    .panel-changed = { $count ->
+        [one] { $count } command
+       *[other] { $count } commands
+    }, yours has { $mine }
+    .panel-reordered = the same number of commands as yours, not the same ones
+    .yours-is = { $theirs }, yours is { $mine }
+    .command-other = another label, tooltip or picture than yours
+    .imported = Imported: { $summary }
+    .nothing-imported = Nothing was imported.

@@ -774,7 +774,7 @@ fn start_mleader(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Optio
         .collect();
     let new_cmd = style
         .map_or_else(MLeaderCommand::new, |style| {
-            MLeaderCommand::with_style(style, multiplier)
+            MLeaderCommand::with_style(*(style), multiplier)
         })
         .with_drawing_resources(block_sources, layers, text_styles)
         .with_layer(app.mleader_layer(i));
@@ -849,23 +849,8 @@ inventory::submit!(crate::app::commands::AppCommandStart {
 
 fn start_qdim(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::annotate::qdim::QdimCommand;
-    let document = &app.tabs[i].scene.session.document;
-    let dim_spacing = document
-        .dim_styles
-        .iter()
-        .find(|style| {
-            style
-                .name
-                .eq_ignore_ascii_case(&document.header.current_dimstyle_name)
-        })
-        .map(|style| style.dimdli)
-        .unwrap_or_else(|| {
-            if document.header.measurement == 1 {
-                3.75
-            } else {
-                0.38
-            }
-        });
+    // Spaced like DIMBASELINE: by the drawing's DIMDLI.
+    let dim_spacing = app.current_dimdli(i);
     let selection = app.tabs[i]
         .scene
         .selected_entities()
@@ -953,20 +938,38 @@ fn start_stretch(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Optio
     let new_cmd = if handles.is_empty() {
         StretchCommand::new(handles, wires)
     } else {
+        // Index the one tessellation by handle instead of asking the scene
+        // for each handle again (and again for outsiders). An entity can
+        // tessellate into several wires, so keep them all: the old per-handle
+        // loop tested and boxed every one.
+        let mut aabb_by_handle: std::collections::HashMap<document::Handle, Vec<[f64; 4]>> =
+            std::collections::HashMap::new();
+        for wire in &wires {
+            let Some(handle) = crate::scene::Scene::handle_from_wire_name(&wire.name) else {
+                continue;
+            };
+            aabb_by_handle
+                .entry(handle)
+                .or_default()
+                .push(wire.aabb.map(f64::from));
+        }
+
         let mut windows = Vec::new();
         if let Some((lo, hi)) = app.tabs[i].last_crossing_window {
             let min_x = lo[0].min(hi[0]);
             let min_y = lo[1].min(hi[1]);
             let max_x = lo[0].max(hi[0]);
             let max_y = lo[1].max(hi[1]);
-            let win_min = glam::DVec3::new(min_x, min_y, f64::NEG_INFINITY);
-            let win_max = glam::DVec3::new(max_x, max_y, f64::INFINITY);
+            // StretchArea stores plane-local XY only; use a finite Z
+            // so the box is accepted (non-finite corners are rejected).
+            let win_min = glam::DVec3::new(min_x, min_y, 0.0);
+            let win_max = glam::DVec3::new(max_x, max_y, 0.0);
 
             let touches = |h: document::Handle| -> bool {
-                let entity_wires = app.tabs[i].scene.wire_models_for(&[h]);
-                entity_wires.iter().any(|wire| {
-                    let [x0, y0, x1, y1] = wire.aabb.map(f64::from);
-                    x0 <= max_x && x1 >= min_x && y0 <= max_y && y1 >= min_y
+                aabb_by_handle.get(&h).is_some_and(|boxes| {
+                    boxes.iter().any(|[x0, y0, x1, y1]| {
+                        *x0 <= max_x && *x1 >= min_x && *y0 <= max_y && *y1 >= min_y
+                    })
                 })
             };
 
@@ -975,28 +978,18 @@ fn start_stretch(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Optio
                 // Any handle that does not touch the crossing window was selected
                 // outside it (e.g. individually picked), so it moves as a whole.
                 for h in &handles {
-                    if !touches(*h) {
-                        let entity_wires = app.tabs[i].scene.wire_models_for(&[*h]);
-                        for w in &entity_wires {
-                            let [x0, y0, x1, y1] = w.aabb.map(f64::from);
-                            if x0.is_finite()
-                                && y0.is_finite()
-                                && x1.is_finite()
-                                && y1.is_finite()
-                            {
-                                windows.push((
-                                    glam::DVec3::new(
-                                        x0 - 1e-4,
-                                        y0 - 1e-4,
-                                        f64::NEG_INFINITY,
-                                    ),
-                                    glam::DVec3::new(
-                                        x1 + 1e-4,
-                                        y1 + 1e-4,
-                                        f64::INFINITY,
-                                    ),
-                                ));
-                            }
+                    if touches(*h) {
+                        continue;
+                    }
+                    let Some(boxes) = aabb_by_handle.get(h) else {
+                        continue;
+                    };
+                    for [x0, y0, x1, y1] in boxes {
+                        if [x0, y0, x1, y1].iter().all(|v| v.is_finite()) {
+                            windows.push((
+                                glam::DVec3::new(x0 - 1e-4, y0 - 1e-4, 0.0),
+                                glam::DVec3::new(x1 + 1e-4, y1 + 1e-4, 0.0),
+                            ));
                         }
                     }
                 }
@@ -1005,7 +998,9 @@ fn start_stretch(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Optio
         StretchCommand::preselected_with_windows(handles, wires, windows)
     };
     app.command_line.push_info(&new_cmd.prompt());
+    app.command_line.set_step_options(new_cmd.options());
     app.tabs[i].active_cmd = Some(Box::new(new_cmd));
+    app.push_ucs_to_cmd(i);
     Some(app.finish_dispatch(command_text))
 }
 
@@ -1836,8 +1831,6 @@ inventory::submit!(crate::app::commands::AppCommandPrefix {
 
 fn start_arctext_args(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let cmd = command_text;
-    use document::entities::Text;
-    use document::types::Vector3;
     let text = cmd.strip_prefix("ARCTEXT").unwrap_or("").trim().to_string();
     if text.is_empty() {
         app.command_line.push_info(
@@ -1869,24 +1862,66 @@ fn start_arctext_args(app: &mut OpenCADStudio, command_text: &str, i: usize) -> 
         return None;
     }
     let n = chars.len();
-    let mut span = arc.end_angle - arc.start_angle;
-    if span <= 0.0 {
-        span += std::f64::consts::TAU;
-    }
-    let height = (arc.radius * 0.12).max(0.1);
+    // One arc-aligned text object tied to the arc: its text, size, offsets
+    // and side of the arc stay editable in Properties (#4294).
+    let doc = &app.tabs[i].scene.session.document;
+    let style_name = match doc.header.current_text_style_name.trim() {
+        "" => "Standard".to_string(),
+        name => name.to_string(),
+    };
+    let style = doc.text_styles.get(&style_name);
+    let true_type = style.map(|s| s.true_type_font.trim().to_string()).unwrap_or_default();
+    let font_file = style.map(|s| s.font_file.trim().to_string()).unwrap_or_default();
+    let is_shx = true_type.is_empty() && !font_file.to_ascii_lowercase().ends_with(".ttf");
+    let font_name = if !true_type.is_empty() {
+        true_type
+    } else {
+        std::path::Path::new(&font_file)
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let height = match doc.header.text_height {
+        h if h > 0.0 => h,
+        _ => (arc.radius * 0.12).max(0.1),
+    };
+    let data = document::entities::ArcAlignedTextData {
+        text: chars.iter().collect(),
+        font_name,
+        big_font_name: style.map(|s| s.big_font_file.clone()).unwrap_or_default(),
+        style_name,
+        center: arc.center,
+        radius: arc.radius,
+        x_scale: 1.0,
+        text_size: height,
+        character_spacing: 0.0,
+        offset_from_arc: 0.0,
+        right_offset: 0.0,
+        left_offset: 0.0,
+        start_angle: arc.start_angle,
+        end_angle: arc.end_angle,
+        reverse: false,
+        text_direction: 1,
+        alignment: 1,
+        text_position: 1,
+        bold: false,
+        italic: false,
+        underlined: false,
+        character_set: 0,
+        pitch_and_family: 34,
+        is_shx,
+        text_color: 256,
+        normal: arc.normal,
+        wizard_flag: true,
+        arc_handle: arc.common.handle,
+    };
     app.push_undo_snapshot(i, "ARCTEXT");
-    for (k, ch) in chars.iter().enumerate() {
-        let ang = arc.start_angle + span * (k as f64 + 0.5) / n as f64;
-        let pos = Vector3::new(
-            arc.center.x + arc.radius * ang.cos(),
-            arc.center.y + arc.radius * ang.sin(),
-            arc.center.z,
-        );
-        let t = Text::with_value(ch.to_string(), pos)
-            .with_height(height)
-            .with_rotation(ang + std::f64::consts::FRAC_PI_2);
-        app.tabs[i].scene.add_entity(document::EntityType::Text(t));
-    }
+    app.commit_entity_handle(document::EntityType::Extended(Box::new(
+        document::entities::ExtendedEntity {
+            common: document::entities::EntityCommon::new(),
+            data: document::entities::ExtendedEntityData::ArcAlignedText(data),
+        },
+    )));
     app.tabs[i].dirty = true;
     app.command_line.push_output(
         crate::tf!("ARCTEXT: placed {n} character(s) along the arc.").as_ref(),
@@ -2384,6 +2419,10 @@ inventory::submit!(crate::app::commands::AppCommandStart {
 fn start_zoom_extents(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     app.tabs[i].scene.remember_current_view();
     app.tabs[i].scene.fit_all();
+    // It regenerates (measured: temporary graphics go, an open Traverse
+    // Editor draws its labels again).
+    app.tabs[i].scene.clear_temp_graphics();
+    app.traverse_after_regen();
     app.command_line
         .push_output(crate::t!("Zoom Extents").as_ref());
     Some(app.finish_dispatch(command_text))
@@ -2423,6 +2462,8 @@ inventory::submit!(crate::app::commands::AppCommandStart {
 fn start_zoom_all(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     app.tabs[i].scene.remember_current_view();
     app.tabs[i].scene.fit_all_with_limits();
+    app.tabs[i].scene.clear_temp_graphics();
+    app.traverse_after_regen();
     app.command_line
         .push_output(crate::t!("Zoom All").as_ref());
     Some(app.finish_dispatch(command_text))

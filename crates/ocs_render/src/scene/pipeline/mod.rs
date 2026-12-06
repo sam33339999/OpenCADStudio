@@ -33,6 +33,8 @@ pub mod gpu_upload;
 pub mod hatch_gpu;
 #[cfg(test)]
 mod hatch_tone_tests;
+#[cfg(test)]
+mod hatch_visual_style_tests;
 pub mod image_gpu;
 pub mod mesh_gpu;
 #[cfg(test)]
@@ -177,9 +179,13 @@ pub struct Pipeline {
     shadow_pipeline: wgpu::RenderPipeline,
     shadow_plain_pipeline: wgpu::RenderPipeline,
     wire_pipeline: wgpu::RenderPipeline,
+    /// `wire_pipeline` for the selection pass: [`SELECTION_PULL`].
+    wire_selection_pipeline: wgpu::RenderPipeline,
     circle_pipeline: wgpu::RenderPipeline,
     ellipse_pipeline: wgpu::RenderPipeline,
     block_wire_pipeline: wgpu::RenderPipeline,
+    /// `block_wire_pipeline` for the selection pass: [`SELECTION_PULL`].
+    block_wire_selection_pipeline: wgpu::RenderPipeline,
     /// Stamps clip-boundary polygons into the stencil buffer (viewports + XCLIP).
     clip_mask_pipeline: wgpu::RenderPipeline,
     /// Black-fragment variant of `wire_pipeline` for 3D mesh outline edges in
@@ -191,6 +197,12 @@ pub struct Pipeline {
     wire_xray_pipeline: wgpu::RenderPipeline,
     /// Sample-count-one preview pipeline composited after the cached scene blit.
     wire_preview_overlay_pipeline: wgpu::RenderPipeline,
+    /// Sample-count-one twins of the block-wire / circle / ellipse / glyph
+    /// pipelines, so previews holding those also stay in the direct overlay.
+    block_wire_preview_overlay_pipeline: wgpu::RenderPipeline,
+    circle_preview_overlay_pipeline: wgpu::RenderPipeline,
+    ellipse_preview_overlay_pipeline: wgpu::RenderPipeline,
+    text_preview_overlay_pipeline: wgpu::RenderPipeline,
     pub(in crate::scene) preview_overlay_direct: bool,
     circle_xray_pipeline: wgpu::RenderPipeline,
     ellipse_xray_pipeline: wgpu::RenderPipeline,
@@ -305,7 +317,7 @@ pub struct Pipeline {
     /// GPU glyph atlas (texture + sampler + bind group). Rebuilt when the shared
     /// CPU atlas revision advances (new glyphs baked, growth, or reset). `None`
     /// until the first text upload.
-    text_atlas_gpu: Option<text_gpu::TextAtlasGpu>,
+    text_atlas_gpu: Option<std::sync::Arc<text_gpu::TextAtlasGpu>>,
     text_atlas_revision: u64,
     /// Glyph-quad vertices for the frame, split at whole glyph boundaries.
     text_gpu: Vec<text_gpu::TextGpu>,
@@ -343,10 +355,13 @@ pub struct Pipeline {
     /// Single-sample texture that receives the MSAA resolve result.
     resolve_view: wgpu::TextureView,
     /// The final wire/text highlight pass can be composited over the cached 2D drawing.
-    wire_highlight_target: Option<(wgpu::TextureView, wgpu::BindGroup)>,
+    wire_highlight_target: Option<HaloTargets>,
     wire_highlight_dirty: bool,
     /// Pipeline + resources for blitting the resolve texture to the surface target.
     blit_pipeline: wgpu::RenderPipeline,
+    /// Composites the highlight overlay as a halo around the objects.
+    glow_pipeline: wgpu::RenderPipeline,
+    halo_rows_pipeline: wgpu::RenderPipeline,
     blit_bind_group_layout: wgpu::BindGroupLayout,
     blit_sampler: wgpu::Sampler,
     blit_bind_group: wgpu::BindGroup,
@@ -384,10 +399,16 @@ pub struct Pipeline {
     pub wire_arena_fallback_handles: rustc_hash::FxHashSet<document::Handle>,
     /// The Model content id both arenas currently mirror (`u64::MAX` = none).
     pub wire_arena_id: u64,
+    /// The wire buffers this slot draws are an earlier slot's arena (the same
+    /// content in another viewport), not its own.
+    pub wire_borrowed: bool,
     /// The draw-depth generation the arenas' slabs baked. A patch rewrites
     /// only the changed entities, so after a full depth rebuild the arenas
     /// have to be rebuilt instead of patched.
     pub wire_arena_depth_generation: u64,
+    /// The arena was copied from another slot's: its analytical uploads and
+    /// handle index are built in full, as for one taken from the pool.
+    pub wire_arena_adopted: bool,
     /// Persistent overlay const buffers for dense-entity highlights, one per
     /// (arena, tint). See [`wire_arena::DenseHighlightConst`] — these replace
     /// the full `consts_cpu` clone + upload `highlight_dense` used to do on
@@ -435,6 +456,30 @@ pub struct Pipeline {
     pub(in crate::scene) gpu_preview_block_wires: Vec<BlockWireGpu>,
     pub(in crate::scene) gpu_preview_circles: Vec<CircleGpu>,
     pub(in crate::scene) gpu_preview_ellipses: Vec<EllipseGpu>,
+    /// Halo wires a command or tool points with (`WireModel::is_halo`), in
+    /// their own colours, drawn only into the halo mask.
+    gpu_halo_wires: Vec<WireGpu>,
+    gpu_halo_circles: Vec<CircleGpu>,
+    gpu_halo_ellipses: Vec<EllipseGpu>,
+    /// The halo wires last uploaded.
+    cached_halo_source: Option<std::sync::Arc<Vec<WireModel>>>,
+    /// The wires only this view shows on top of the shared base arena (the
+    /// objects the annotation scale reaches): drawn in the main wire pass,
+    /// in draw order, from these small lists.
+    pub(in crate::scene) gpu_overlay_wires: Vec<WireGpu>,
+    pub(in crate::scene) gpu_overlay_block_wires: Vec<BlockWireGpu>,
+    pub(in crate::scene) gpu_overlay_circles: Vec<CircleGpu>,
+    pub(in crate::scene) gpu_overlay_ellipses: Vec<EllipseGpu>,
+    /// The overlay those lists hold (0 for none).
+    pub(in crate::scene) overlay_id: u64,
+    /// What the block, circle and ellipse uploads were built from: the arena's
+    /// content, or (`analytic_own`) a frozen-layer view's own set, which a
+    /// slot borrowing this one's arena must not take.
+    pub(in crate::scene) analytic_key: u64,
+    pub(in crate::scene) analytic_own: bool,
+    /// The overlay's glyphs and block glyphs, drawn with the text pass.
+    pub(in crate::scene) overlay_text_gpu: Vec<text_gpu::TextGpu>,
+    pub(in crate::scene) overlay_block_text_gpu: Vec<text_gpu::BlockTextGpu>,
     /// Wipeout masks — solid fills rendered after wires in a separate pass via
     /// the legacy per-primitive `WipeoutGpu` renderer.
     gpu_wipeouts: Vec<WipeoutGpu>,
@@ -486,6 +531,8 @@ pub struct Pipeline {
     /// same Arc even when an unrelated entity advances `geometry_epoch`.
     pub cached_hatch_source: Option<std::sync::Arc<Vec<HatchModel>>>,
     pub cached_preview_hatch_source: Option<std::sync::Arc<Vec<HatchModel>>>,
+    /// The selected fills last uploaded into the halo mask.
+    pub cached_selection_hatch_source: Option<std::sync::Arc<Vec<HatchModel>>>,
     pub cached_wipeout_source: Option<std::sync::Arc<Vec<HatchModel>>>,
     pub cached_image_source: Option<std::sync::Arc<Vec<ImageModel>>>,
     pub cached_point_cloud_source:
@@ -493,6 +540,16 @@ pub struct Pipeline {
     pub cached_text_source: Option<std::sync::Arc<Vec<text_gpu::TextVertex>>>,
     pub cached_annotation_highlight_source: Option<std::sync::Arc<Vec<WireModel>>>,
     pub cached_selected_annotation_source: Option<std::sync::Arc<Vec<WireModel>>>,
+    /// The selected overlay wires of a view over a shared base, by (overlay,
+    /// selected annotation) and the selected set: a fresh list each refresh
+    /// never matched the selected-highlight cache, so every hover change
+    /// re-emitted a SELECT ALL (~200 ms).
+    #[allow(clippy::type_complexity)]
+    pub cached_selected_extra: Option<(
+        (usize, usize),
+        std::sync::Arc<rustc_hash::FxHashSet<document::Handle>>,
+        std::sync::Arc<Vec<WireModel>>,
+    )>,
     pub cached_mesh_source: Option<std::sync::Arc<Vec<MeshLodSet>>>,
     pub cached_face3d_source: Option<std::sync::Arc<Vec<WireModel>>>,
     pub cached_face3d_depth_source: Option<std::sync::Weak<rustc_hash::FxHashMap<u64, [f32; 2]>>>,
@@ -510,6 +567,9 @@ pub struct Pipeline {
     /// Model-tile tessellation) and `upload_wires` is skipped. `u64::MAX` =
     /// nothing uploaded yet.
     pub cached_wire_id: u64,
+    /// The content the wire arena was last brought to: the view's own, or
+    /// the shared base it draws (`ViewportData::arena_base`).
+    pub cached_arena_id: u64,
     /// `(wire_content_id, selection_generation)` the selection xray overlay
     /// (`gpu_selected_wires`) was last built for. Rebuilt when either changes —
     /// a pick bumps only `selection_generation`, refreshing the overlay without
@@ -607,6 +667,118 @@ impl Pipeline {
     /// uploads this slot now holds. Without a complete record (or with the
     /// feature off) in-place patching stays disabled until the next full
     /// upload.
+    /// GPU copies of this slot's block, circle and ellipse uploads with their
+    /// recorded slots pointed at the copies: a slot drawing a content patched
+    /// forward from this one's (another viewport scale) patches them in
+    /// place instead of rebuilding every block placement (~90 ms).
+    pub fn analytic_copy(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<AnalyticCopy> {
+        let slots = self.analytic_slots.as_ref()?;
+        if slots.blocks_id != std::sync::Arc::as_ptr(&self.gpu_block_wires) as usize
+            || slots.circles_id != std::sync::Arc::as_ptr(&self.gpu_circles) as usize
+            || slots.ellipses_id != std::sync::Arc::as_ptr(&self.gpu_ellipses) as usize
+        {
+            return None;
+        }
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("analytic.duplicate"),
+        });
+        let mut copies: rustc_hash::FxHashMap<wgpu::Buffer, wgpu::Buffer> = rustc_hash::FxHashMap::default();
+        let mut copy = |buf: &wgpu::Buffer| -> Option<wgpu::Buffer> {
+            if let Some(done) = copies.get(buf) {
+                return Some(done.clone());
+            }
+            if !buf.usage().contains(wgpu::BufferUsages::COPY_SRC) {
+                return None;
+            }
+            let new = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("analytic.copy"),
+                size: buf.size(),
+                usage: buf.usage(),
+                mapped_at_creation: false,
+            });
+            encoder.copy_buffer_to_buffer(buf, 0, &new, 0, buf.size());
+            copies.insert(buf.clone(), new.clone());
+            Some(new)
+        };
+        let mut arenas: rustc_hash::FxHashMap<usize, std::sync::Arc<wire_gpu::BlockArena>> =
+            rustc_hash::FxHashMap::default();
+        let mut blocks = Vec::with_capacity(self.gpu_block_wires.len());
+        for gpu in self.gpu_block_wires.iter() {
+            let key = std::sync::Arc::as_ptr(&gpu.arena) as usize;
+            let arena = match arenas.get(&key) {
+                Some(arena) => std::sync::Arc::clone(arena),
+                None => {
+                    let arena = std::sync::Arc::new(wire_gpu::BlockArena {
+                        vertex_buffer: gpu.arena.vertex_buffer.clone(),
+                        instance_buffer: copy(&gpu.arena.instance_buffer)?,
+                        bind_group: std::sync::Arc::clone(&gpu.arena.bind_group),
+                        bytes: gpu.arena.bytes,
+                    });
+                    arenas.insert(key, std::sync::Arc::clone(&arena));
+                    arena
+                }
+            };
+            blocks.push(BlockWireGpu { arena, ..gpu.clone() });
+        }
+        let circles = self
+            .gpu_circles
+            .iter()
+            .map(|gpu| {
+                Some(CircleGpu {
+                    instance_buffer: copy(&gpu.instance_buffer)?,
+                    instance_count: gpu.instance_count,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let ellipses = self
+            .gpu_ellipses
+            .iter()
+            .map(|gpu| {
+                Some(EllipseGpu {
+                    instance_buffer: copy(&gpu.instance_buffer)?,
+                    instance_count: gpu.instance_count,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let block_buffers = slots
+            .block_buffers
+            .iter()
+            .map(&mut copy)
+            .collect::<Option<Vec<_>>>()?;
+        queue.submit([encoder.finish()]);
+        Some(AnalyticCopy {
+            blocks: std::sync::Arc::new(blocks),
+            circles: std::sync::Arc::new(circles),
+            ellipses: std::sync::Arc::new(ellipses),
+            by_handle: slots.by_handle.clone(),
+            block_buffers,
+            shapes: slots.shapes.clone(),
+            depth_generation: slots.depth_generation,
+            contributors: self.partition_contributors.clone(),
+            partition_depth_generation: self.partition_depth_generation,
+        })
+    }
+
+    /// Take an [`AnalyticCopy`] as this slot's own uploads.
+    pub fn install_analytic_copy(&mut self, copy: AnalyticCopy) {
+        self.gpu_block_wires = copy.blocks;
+        self.gpu_circles = copy.circles;
+        self.gpu_ellipses = copy.ellipses;
+        self.partition_contributors = copy.contributors;
+        self.partition_depth_generation = copy.partition_depth_generation;
+        self.analytic_slots = Some(analytic_slots::AnalyticSlots {
+            by_handle: copy.by_handle,
+            block_buffers: copy.block_buffers,
+            shapes: copy.shapes,
+            circle_buffer: self.gpu_circles.first().map(|gpu| gpu.instance_buffer.clone()),
+            ellipse_buffer: self.gpu_ellipses.first().map(|gpu| gpu.instance_buffer.clone()),
+            blocks_id: std::sync::Arc::as_ptr(&self.gpu_block_wires) as usize,
+            circles_id: std::sync::Arc::as_ptr(&self.gpu_circles) as usize,
+            ellipses_id: std::sync::Arc::as_ptr(&self.gpu_ellipses) as usize,
+            depth_generation: copy.depth_generation,
+        });
+    }
+
     pub fn record_analytic_slots(
         &mut self,
         blocks: Option<wire_gpu::BlockTracking>,
@@ -853,11 +1025,13 @@ impl Pipeline {
                     if let Some(instances) = circles.as_mut() {
                         for instance in instances {
                             instance.color = color;
+                            instance.extra[0] = 0.0;
                         }
                     }
                     if let Some(instances) = ellipses.as_mut() {
                         for instance in instances {
                             instance.color = color;
+                            instance.params[3] = 0.0;
                         }
                     }
                 }
@@ -999,6 +1173,7 @@ impl Pipeline {
         color: [f32; 4],
         depth_map: &rustc_hash::FxHashMap<u64, [f32; 2]>,
         annotation_context_wires: &[WireModel],
+        lent: Option<LentArena<'_>>,
     ) -> Vec<WireGpu> {
         const MIN_POINTS: usize = 8192;
         const MAX_CACHE_BYTES: usize = 128 * 1024 * 1024;
@@ -1013,36 +1188,60 @@ impl Pipeline {
             );
         }
 
+        let phase = crate::perf::enabled().then(iced::time::Instant::now);
         // Annotation outlines are transient and can share an entity handle
         // with resident wires. Never include them in a resident cache entry.
         let transient: rustc_hash::FxHashSet<usize> = annotation_context_wires
             .iter().map(|wire| wire as *const WireModel as usize).collect();
+        // Each wire's handle (None: transient or unnamed) and whether it is a
+        // plain run, parsed once and in parallel (SELECT ALL: 100k wires).
+        let parsed: Vec<Option<(u64, bool)>> = {
+            use crate::par::prelude::*;
+            wires
+                .par_iter()
+                .map(|wire| {
+                    if transient.contains(&(*wire as *const WireModel as usize)) {
+                        return None;
+                    }
+                    wire_gpu::fast_parse_u64(&wire.name).map(|handle| {
+                        (handle, wire_arena::classify_wire(wire) == wire_arena::WireKind::Regular)
+                    })
+                })
+                .collect()
+        };
         let mut counts = rustc_hash::FxHashMap::<u64, usize>::default();
         let mut wire_counts = rustc_hash::FxHashMap::<document::Handle, usize>::default();
         let mut ineligible = rustc_hash::FxHashSet::default();
-        for wire in wires {
-            if transient.contains(&(*wire as *const WireModel as usize)) { continue; }
-            if let Some(handle) = wire_gpu::fast_parse_u64(&wire.name) {
+        for (wire, parsed) in wires.iter().zip(&parsed) {
+            if let Some((handle, regular)) = *parsed {
                 *counts.entry(handle).or_default() += wire.points.len();
                 let handle = document::Handle::new(handle);
                 *wire_counts.entry(handle).or_default() += 1;
-                if wire_arena::classify_wire(wire) != wire_arena::WireKind::Regular {
+                if !regular {
                     ineligible.insert(handle);
                 }
             }
         }
+        // A large selection (SELECT ALL, a layer's worth) tints every regular
+        // object from the resident arena: re-emitting their instances on the
+        // CPU took 150 ms for 95k objects. Adjacent objects merge into a few
+        // draw ranges. A small selection keeps the per-object threshold.
+        const LARGE_SELECTION: usize = 2048;
+        let dense_min_points = if wire_counts.len() > LARGE_SELECTION { 0 } else { MIN_POINTS };
         wire_counts.retain(|handle, _| {
             !ineligible.contains(handle)
-                && counts.get(&handle.value()).copied().unwrap_or(0) >= MIN_POINTS
+                && counts.get(&handle.value()).copied().unwrap_or(0) >= dense_min_points
         });
-        let (mut output, reused) = match (
-            &self.wire_arena,
-            &self.wire_const_bgl,
-            self.highlight_wire_cache_key,
-        ) {
-            (Some(arena), Some(bgl), Some((wire_id, depth_generation)))
-                if self.wire_arena_id == wire_id
-                    && self.wire_arena_depth_generation == depth_generation =>
+        let t_count = phase.map(|t| t.elapsed().as_secs_f64() * 1000.0);
+        // A slot drawing another slot's arena tints through that arena.
+        let source = match (&self.wire_arena, lent) {
+            (Some(arena), _) => Some((arena, self.wire_arena_id, self.wire_arena_depth_generation)),
+            (None, Some(lent)) => Some((lent.arena, lent.content_id, lent.depth_generation)),
+            (None, None) => None,
+        };
+        let (mut output, reused) = match (source, &self.wire_const_bgl, self.highlight_wire_cache_key) {
+            (Some((arena, arena_id, arena_depth)), Some(bgl), Some((wire_id, depth_generation)))
+                if arena_id == wire_id && arena_depth == depth_generation =>
             {
                 arena.highlight_dense(
                     device,
@@ -1055,14 +1254,15 @@ impl Pipeline {
             }
             _ => (Vec::new(), rustc_hash::FxHashSet::default()),
         };
+        let t_dense = phase.map(|t| t.elapsed().as_secs_f64() * 1000.0);
         let mut groups = rustc_hash::FxHashMap::<u64, Vec<&WireModel>>::default();
         let mut small = Vec::new();
-        for &wire in wires {
+        for (&wire, parsed) in wires.iter().zip(&parsed) {
             if transient.contains(&(wire as *const WireModel as usize)) {
                 small.push(wire);
                 continue;
             }
-            match wire_gpu::fast_parse_u64(&wire.name) {
+            match parsed.map(|(handle, _)| handle) {
                 Some(handle) if reused.contains(&document::Handle::new(handle)) => {}
                 Some(handle) if counts.get(&handle).copied().unwrap_or(0) >= MIN_POINTS => {
                     groups.entry(handle).or_default().push(wire);
@@ -1070,9 +1270,23 @@ impl Pipeline {
                 _ => small.push(wire),
             }
         }
+        let t_split = phase.map(|t| t.elapsed().as_secs_f64() * 1000.0);
         output.extend(
             self.highlight_small_wire_chunks(device, queue, &small, color, depth_map, &transient),
         );
+        if let Some(started) = phase.filter(|_| wires.len() > 4096) {
+            crate::perf_record!(
+                "[perf] highlight-regular-detail count={:.1} dense={:.1} split={:.1} small={:.1} wires={} dense_handles={} reused={} small_wires={}",
+                t_count.unwrap_or(0.0),
+                t_dense.unwrap_or(0.0) - t_count.unwrap_or(0.0),
+                t_split.unwrap_or(0.0) - t_dense.unwrap_or(0.0),
+                started.elapsed().as_secs_f64() * 1000.0 - t_split.unwrap_or(0.0),
+                wires.len(),
+                wire_counts.len(),
+                reused.len(),
+                small.len(),
+            );
+        }
         for (handle, group) in groups {
             let key = (handle, color.map(f32::to_bits));
             if let Some(cached) = self.highlight_wire_cache.get(&key) {
@@ -1120,6 +1334,7 @@ impl Pipeline {
         refresh_selected: bool,
         refresh_hover: bool,
         hover_key: (u64, u64),
+        lent: Option<LentArena<'_>>,
     ) {
         let tint_key = selected_tint.map(|color| color.map(f32::to_bits));
         let selected_cache_ready = self.selected_highlight_gpu_cache.as_ref().is_some_and(|cache| {
@@ -1135,7 +1350,12 @@ impl Pipeline {
         // selection (or the wires under it) changed. Hover-only bumps — every
         // rollover and marquee tick — skip the O(selected) gather, re-emit and
         // re-upload entirely, reusing the cached GPU buffers untouched.
-        if refresh_selected || !selected_cache_ready {
+        // The cache key holds every input of the half (content, depths, tint,
+        // the set itself, its annotation wires): a generation bump with the
+        // same set (a SELECT ending, a pickfirst commit) re-emitted a SELECT
+        // ALL for nothing (~170 ms).
+        let _ = refresh_selected;
+        if !selected_cache_ready {
             self.upload_selected_wires(
                 device,
                 queue,
@@ -1145,6 +1365,7 @@ impl Pipeline {
                 selected_annotation,
                 depth_map,
                 selected_tint,
+                lent,
             );
             self.upload_text_highlight(
                 device,
@@ -1187,6 +1408,7 @@ impl Pipeline {
                 hover_annotation,
                 depth_map,
                 selected_tint,
+                lent,
             );
             if self
                 .hover_text_gpu_cache
@@ -1240,6 +1462,7 @@ impl Pipeline {
         annotation_context_wires: &[WireModel],
         depth_map: &rustc_hash::FxHashMap<u64, [f32; 2]>,
         selected_tint: Option<[f32; 4]>,
+        lent: Option<LentArena<'_>>,
     ) {
         let perf_started = crate::perf::enabled().then(iced::time::Instant::now);
         if selected.is_empty() && hovered.is_empty() && annotation_context_wires.is_empty() {
@@ -1337,12 +1560,19 @@ impl Pipeline {
                 tint,
                 depth_map,
                 annotation_context_wires,
+                lent,
             )
         } else {
             Vec::new()
         };
         gpu.extend(self.highlight_regular_wires(
-            device, queue, &hover_regular, WireModel::HOVER, depth_map, annotation_context_wires,
+            device,
+            queue,
+            &hover_regular,
+            WireModel::HOVER,
+            depth_map,
+            annotation_context_wires,
+            lent,
         ));
         let t_regular = perf_started.map(|t| t.elapsed().as_secs_f64() * 1000.0);
         self.gpu_selected_wires = gpu;
@@ -1454,15 +1684,25 @@ analytic={:.1} regular={:.1} blocks={:.1}",
             }
         }
         if let Some(tint) = selected_tint {
-            for h in selected {
-                push(
-                    &self.wire_handle_index,
-                    h.value(),
-                    tint,
-                    wires,
-                    &mut out,
-                    &mut selected_blocks,
-                );
+            // A large selection walks in parallel chunks: SELECT ALL copied
+            // ~300k glyph vertices on one thread (60-80 ms).
+            use crate::par::prelude::*;
+            let handles: Vec<u64> = selected.iter().map(|handle| handle.value()).collect();
+            let index = &self.wire_handle_index;
+            let parts: Vec<(Vec<text_gpu::TextVertex>, Vec<&WireModel>)> = handles
+                .par_chunks(4096)
+                .map(|chunk| {
+                    let (mut verts, mut blocks) = (Vec::new(), Vec::new());
+                    for &handle in chunk {
+                        push(index, handle, tint, wires, &mut verts, &mut blocks);
+                    }
+                    (verts, blocks)
+                })
+                .collect();
+            out.reserve(parts.iter().map(|(verts, _)| verts.len()).sum());
+            for (verts, blocks) in parts {
+                out.extend(verts);
+                selected_blocks.extend(blocks);
             }
         }
         for h in hovered.iter().filter(|handle| !selected.contains(handle)) {
@@ -1490,7 +1730,9 @@ analytic={:.1} regular={:.1} blocks={:.1}",
                 }
             }
         }
+        let t_gather = perf_started.map(|t| t.elapsed().as_secs_f64() * 1000.0);
         self.text_highlight_gpu = text_gpu::upload_vertices(device, queue, &out);
+        let t_upload = perf_started.map(|t| t.elapsed().as_secs_f64() * 1000.0);
         let mut block_gpu = if let Some(tint) = selected_tint {
             text_gpu::upload_block_vertex_refs(
                 device,
@@ -1514,9 +1756,12 @@ analytic={:.1} regular={:.1} blocks={:.1}",
             let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
             if elapsed_ms >= 1.0 {
                 crate::perf_record!(
-                    "[perf] text-highlight {:>7.1}ms vertices={}",
+                    "[perf] text-highlight {:>7.1}ms vertices={} gather={:.1} upload={:.1} blocks={} ",
                     elapsed_ms,
                     out.len(),
+                    t_gather.unwrap_or(0.0),
+                    t_upload.unwrap_or(0.0) - t_gather.unwrap_or(0.0),
+                    selected_blocks.len() + hover_blocks.len(),
                 );
             }
         }
@@ -1525,6 +1770,49 @@ analytic={:.1} regular={:.1} blocks={:.1}",
     /// Upload the live overlay (command preview / interim / grip-drag) wires.
     /// Small and refreshed each frame they're present; kept separate from the
     /// base wire buffer so a drag never re-uploads the resident base set.
+    /// Upload a view's overlay (see `gpu_overlay_wires`) as the preview
+    /// lists are: a few hundred wires, partitioned the same way.
+    pub fn upload_overlay_wires(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        wires: &[WireModel],
+        depth_map: &rustc_hash::FxHashMap<u64, [f32; 2]>,
+    ) {
+        let preview = (
+            std::mem::take(&mut self.gpu_preview_wires),
+            std::mem::take(&mut self.gpu_preview_block_wires),
+            std::mem::take(&mut self.gpu_preview_circles),
+            std::mem::take(&mut self.gpu_preview_ellipses),
+        );
+        self.upload_preview_wires(device, queue, wires, depth_map);
+        self.gpu_overlay_wires = std::mem::replace(&mut self.gpu_preview_wires, preview.0);
+        self.gpu_overlay_block_wires = std::mem::replace(&mut self.gpu_preview_block_wires, preview.1);
+        self.gpu_overlay_circles = std::mem::replace(&mut self.gpu_preview_circles, preview.2);
+        self.gpu_overlay_ellipses = std::mem::replace(&mut self.gpu_preview_ellipses, preview.3);
+    }
+
+    /// Upload a view's overlay glyphs (see `gpu_overlay_wires`).
+    pub fn upload_overlay_text(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        verts: &[text_gpu::TextVertex],
+        wires: &[WireModel],
+        depth_map: &rustc_hash::FxHashMap<u64, [f32; 2]>,
+    ) {
+        self.overlay_text_gpu = if verts.is_empty() {
+            Vec::new()
+        } else {
+            text_gpu::upload_vertices(device, queue, verts)
+        };
+        self.overlay_block_text_gpu = if wires.is_empty() {
+            Vec::new()
+        } else {
+            text_gpu::upload_block_vertices(device, queue, wires, depth_map)
+        };
+    }
+
     pub fn upload_preview_wires(
         &mut self,
         device: &wgpu::Device,
@@ -2228,56 +2516,35 @@ analytic={:.1} regular={:.1} blocks={:.1}",
         edge_wires: &[WireModel],
         selected_edge_wires: &[WireModel],
     ) {
-        let edge_handles: rustc_hash::FxHashSet<document::Handle> = edge_wires
+        // A solid picked by one edge or face highlights that part alone (its
+        // wire carries the bare handle); any other fills the halo mask with
+        // its faces, so the halo rings its outline only.
+        let part_picked: rustc_hash::FxHashSet<document::Handle> = edge_wires
             .iter()
             .chain(selected_edge_wires)
-            .filter_map(|wire| wire.name.strip_prefix("mesh-edge:"))
-            .filter_map(|value| value.parse::<u64>().ok())
+            .filter_map(|wire| wire.name.parse::<u64>().ok())
             .map(document::Handle::new)
             .collect();
         self.mesh_highlight_draws = Self::mesh_highlight_draws(
             &self.mesh_ranges_by_handle,
             selected,
             hovered,
-            &edge_handles,
+            &part_picked,
         );
     }
 
-    pub(in crate::scene) fn has_hovered_mesh(
-        &self,
-        meshes: &std::sync::Arc<Vec<MeshLodSet>>,
-        hovered: &rustc_hash::FxHashSet<document::Handle>,
-    ) -> bool {
-        if hovered.is_empty() {
-            return false;
-        }
-        if self
-            .cached_mesh_source
-            .as_ref()
-            .is_some_and(|source| std::sync::Arc::ptr_eq(source, meshes))
-        {
-            return hovered
-                .iter()
-                .any(|handle| self.mesh_ranges_by_handle.contains_key(handle));
-        }
-        meshes
-            .iter()
-            .filter_map(MeshLodSet::entity_handle)
-            .any(|handle| hovered.contains(&handle))
-    }
-
     /// The highlight draws for the picked and the hovered solids: the resident
-    /// ranges of each, leaving out the ones highlighted by their edges.
+    /// ranges of each, leaving out `parts` (solids picked by one part).
     fn mesh_highlight_draws(
         ranges_by_handle: &rustc_hash::FxHashMap<document::Handle, Vec<MeshResidentRange>>,
         selected: &rustc_hash::FxHashSet<document::Handle>,
         hovered: &rustc_hash::FxHashSet<document::Handle>,
-        edge_handles: &rustc_hash::FxHashSet<document::Handle>,
+        parts: &rustc_hash::FxHashSet<document::Handle>,
     ) -> Vec<MeshHighlightDraw> {
         let mut out = Vec::new();
         for handle in selected
             .iter()
-            .filter(|handle| !edge_handles.contains(handle))
+            .filter(|handle| !parts.contains(handle))
         {
             if let Some(ranges) = ranges_by_handle.get(handle) {
                 out.extend(ranges.iter().copied().map(|range| MeshHighlightDraw {
@@ -2288,7 +2555,7 @@ analytic={:.1} regular={:.1} blocks={:.1}",
         }
         for handle in hovered
             .iter()
-            .filter(|handle| !selected.contains(handle) && !edge_handles.contains(handle))
+            .filter(|handle| !selected.contains(handle) && !parts.contains(handle))
         {
             if let Some(ranges) = ranges_by_handle.get(handle) {
                 out.extend(ranges.iter().copied().map(|range| MeshHighlightDraw {
@@ -2499,6 +2766,20 @@ analytic={:.1} regular={:.1} blocks={:.1}",
         }
     }
 
+    /// Show the resident fills `owner` uploaded for the same hatch set in
+    /// another viewport; `false` leaves this slot to upload its own.
+    pub(in crate::scene) fn share_hatches_from(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        owner: &Pipeline,
+    ) -> bool {
+        self.hatch_gpu.share_resident_from(device, queue, &owner.hatch_gpu)
+            && self
+                .hatch_translucent_gpu
+                .share_resident_from(device, queue, &owner.hatch_translucent_gpu)
+    }
+
     pub fn upload_preview_hatches(
         &mut self,
         device: &wgpu::Device,
@@ -2514,6 +2795,68 @@ analytic={:.1} regular={:.1} blocks={:.1}",
                 hatches.len(),
             );
         }
+    }
+
+    /// The halo wires into the mask, in their own colours, when they changed.
+    /// `true` when the mask has to be drawn again.
+    pub(in crate::scene) fn prepare_halo_wires(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        wires: &std::sync::Arc<Vec<WireModel>>,
+        depth_map: &rustc_hash::FxHashMap<u64, [f32; 2]>,
+    ) -> bool {
+        let unchanged = self.cached_halo_source.as_ref().is_some_and(|source| {
+            std::sync::Arc::ptr_eq(source, wires) || (source.is_empty() && wires.is_empty())
+        });
+        if unchanged {
+            return false;
+        }
+        self.cached_halo_source = Some(std::sync::Arc::clone(wires));
+        if wires.is_empty() {
+            self.gpu_halo_wires.clear();
+            self.gpu_halo_circles.clear();
+            self.gpu_halo_ellipses.clear();
+            return true;
+        }
+        let partitioned = wire_arena::partition_wires(wires, depth_map);
+        let mut lines = partitioned.regular;
+        lines.extend(partitioned.mesh);
+        self.gpu_halo_wires = if lines.is_empty() {
+            vec![]
+        } else {
+            WireGpu::from_run_refs(device, queue, &lines, depth_map, false, self.wire_const_bgl.as_ref())
+        };
+        self.gpu_halo_circles = if partitioned.circle_instances.is_empty() {
+            vec![]
+        } else {
+            vec![CircleGpu::from_instances(device, queue, "halo.circles", &partitioned.circle_instances)]
+        };
+        self.gpu_halo_ellipses = if partitioned.ellipse_instances.is_empty() {
+            vec![]
+        } else {
+            vec![EllipseGpu::from_instances(device, queue, "halo.ellipses", &partitioned.ellipse_instances)]
+        };
+        true
+    }
+
+    /// The selected fills into the halo mask, when they changed. `true` when
+    /// the mask has to be drawn again.
+    pub(in crate::scene) fn prepare_selection_hatches(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        hatches: &std::sync::Arc<Vec<HatchModel>>,
+    ) -> bool {
+        let unchanged = self.cached_selection_hatch_source.as_ref().is_some_and(|source| {
+            std::sync::Arc::ptr_eq(source, hatches) || (source.is_empty() && hatches.is_empty())
+        });
+        if unchanged {
+            return false;
+        }
+        self.hatch_gpu.upload_selection(device, queue, hatches);
+        self.cached_selection_hatch_source = Some(std::sync::Arc::clone(hatches));
+        true
     }
 
     pub fn upload_wipeouts(
@@ -2557,18 +2900,34 @@ analytic={:.1} regular={:.1} blocks={:.1}",
         self.gpu_point_clouds.set_view(queue, light, clip);
     }
 
+    /// Draw the text `owner` uploaded: the same document text and block text
+    /// in another viewport, so the vertex buffers and the glyph atlas are
+    /// shared instead of uploaded once per viewport.
+    pub(in crate::scene) fn share_text_from(&mut self, owner: &Pipeline) {
+        self.text_atlas_gpu = owner.text_atlas_gpu.clone();
+        self.text_atlas_revision = owner.text_atlas_revision;
+        self.text_gpu = owner.text_gpu.clone();
+        self.block_text_gpu = owner.block_text_gpu.clone();
+    }
+
     /// (Re)build the GPU glyph atlas from the shared CPU atlas when it changed
     /// since the last upload (new glyphs baked by the text collector).
     pub fn sync_text_atlas(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         if let Ok(atlas) = crate::text::sdf_atlas::text_atlas().lock() {
             let revision = atlas.revision();
             if self.text_atlas_gpu.is_none() || self.text_atlas_revision != revision {
-                self.text_atlas_gpu = Some(text_gpu::TextAtlasGpu::upload(
-                    device,
-                    queue,
-                    &atlas,
-                    &self.text_atlas_bgl,
-                ));
+                let updated = self
+                    .text_atlas_gpu
+                    .as_ref()
+                    .is_some_and(|gpu| gpu.update(queue, &atlas));
+                if !updated {
+                    self.text_atlas_gpu = Some(std::sync::Arc::new(text_gpu::TextAtlasGpu::upload(
+                        device,
+                        queue,
+                        &atlas,
+                        &self.text_atlas_bgl,
+                    )));
+                }
                 self.text_atlas_revision = revision;
             }
         }
@@ -2705,6 +3064,9 @@ analytic={:.1} regular={:.1} blocks={:.1}",
         ));
         let mut selection = uniforms;
         selection.transparency_enable = 1.0;
+        // The selection pass draws the halo mask (see `halo_mask` in the
+        // line shaders): widen encoded negative, dashes drawn solid.
+        selection.highlight_widen = -(uniforms.highlight_widen.max(0.0) + 1.0);
         uniforms.highlight_widen = 0.0;
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
         queue.write_buffer(
@@ -2811,6 +3173,78 @@ analytic={:.1} regular={:.1} blocks={:.1}",
         );
     }
 
+    /// The faces of the selected and hovered solids into the halo mask: the
+    /// halo rings their outline on screen and leaves their edges and faces
+    /// as the frame drew them.
+    fn draw_mesh_highlights<'pass>(&'pass self, pass: &mut wgpu::RenderPass<'pass>) {
+        // Selection / hover highlight reuses index ranges already
+        // resident in the chunk buffers; hover never uploads geometry.
+        for kind in [MeshHighlightKind::Selected, MeshHighlightKind::Hover] {
+            if !self
+                .mesh_highlight_draws
+                .iter()
+                .any(|draw| draw.kind == kind)
+            {
+                continue;
+            }
+            for draw in self
+                .mesh_highlight_draws
+                .iter()
+                .filter(|draw| draw.kind == kind)
+            {
+                let chunk = if draw.range.dynamic {
+                    self.gpu_mesh_dynamic.get(draw.range.chunk)
+                } else {
+                    self.gpu_mesh_batch.get(draw.range.chunk)
+                };
+                let Some(chunk) = chunk else {
+                    continue;
+                };
+                if draw.range.index_count == 0 {
+                    continue;
+                }
+                pass.set_pipeline(match (kind, chunk.compact_vertices) {
+                    (MeshHighlightKind::Selected, false) => {
+                        &self.mesh_selected_pipeline
+                    }
+                    (MeshHighlightKind::Selected, true) => {
+                        &self.mesh_plain_selected_pipeline
+                    }
+                    (MeshHighlightKind::Hover, false) => &self.mesh_hover_pipeline,
+                    (MeshHighlightKind::Hover, true) => &self.mesh_plain_hover_pipeline,
+                });
+                pass.set_bind_group(
+                    1,
+                    chunk
+                        .material_bind_group
+                        .as_ref()
+                        .unwrap_or(&self.mesh_default_material_bind_group),
+                    &[],
+                );
+                pass.set_vertex_buffer(0, chunk.vertex_buffer.slice(..));
+                pass.set_vertex_buffer(1, chunk.instance_buffer.slice(..));
+                if draw.range.transparent {
+                    pass.set_index_buffer(
+                        chunk.transp_index_buffer.slice(..),
+                        wgpu::IndexFormat::Uint32,
+                    );
+                } else {
+                    pass.set_index_buffer(
+                        chunk.index_buffer.slice(..),
+                        wgpu::IndexFormat::Uint32,
+                    );
+                }
+                pass.draw_indexed(
+                    draw.range.index_start
+                        ..draw.range.index_start + draw.range.index_count,
+                    0,
+                    draw.range.instance_start
+                        ..draw.range.instance_start + draw.range.instance_count,
+                );
+            }
+        }
+    }
+
     fn has_wire_highlights(&self) -> bool {
         !self.gpu_selected_wires.is_empty()
             || !self.gpu_selected_block_wires.is_empty()
@@ -2818,6 +3252,11 @@ analytic={:.1} regular={:.1} blocks={:.1}",
             || !self.gpu_selected_ellipses.is_empty()
             || !self.text_highlight_gpu.is_empty()
             || !self.block_text_highlight_gpu.is_empty()
+            || self.hatch_gpu.has_selection()
+            || !self.mesh_highlight_draws.is_empty()
+            || !self.gpu_halo_wires.is_empty()
+            || !self.gpu_halo_circles.is_empty()
+            || !self.gpu_halo_ellipses.is_empty()
     }
 
     fn render_wire_highlights(
@@ -2868,11 +3307,46 @@ analytic={:.1} regular={:.1} blocks={:.1}",
             multiview_mask: None,
         });
         pass.set_viewport(raster.x, raster.y, raster.width, raster.height, 0.0, 1.0);
+        // Selected fills first: the halo rings their outline, the lines on
+        // top keep theirs.
+        if self.hatch_gpu.has_selection() {
+            self.hatch_gpu.draw_selection(&mut pass, &self.selection_uniform_bind_group, stencil_ref);
+        }
         pass.set_bind_group(0, &self.selection_uniform_bind_group, &[]);
+        self.draw_mesh_highlights(&mut pass);
+        // What a command points at, in its own halo colour.
+        if !self.gpu_halo_wires.is_empty() {
+            pass.set_pipeline(&self.wire_xray_pipeline);
+            for wire in &self.gpu_halo_wires {
+                if wire.instance_count > 0 {
+                    if let Some(bg) = &wire.const_bind_group {
+                        pass.set_bind_group(1, bg.as_ref(), &[]);
+                    }
+                    pass.set_vertex_buffer(0, wire.instance_buffer.slice(..));
+                    pass.draw(0..6, wire.first_instance..wire.first_instance + wire.instance_count);
+                }
+            }
+        }
+        if !self.gpu_halo_circles.is_empty() {
+            pass.set_pipeline(&self.circle_xray_pipeline);
+            pass.set_bind_group(0, &self.selection_uniform_bind_group, &[]);
+            for circles in &self.gpu_halo_circles {
+                pass.set_vertex_buffer(0, circles.instance_buffer.slice(..));
+                pass.draw(0..6, 0..circles.instance_count);
+            }
+        }
+        if !self.gpu_halo_ellipses.is_empty() {
+            pass.set_pipeline(&self.ellipse_xray_pipeline);
+            pass.set_bind_group(0, &self.selection_uniform_bind_group, &[]);
+            for ellipses in &self.gpu_halo_ellipses {
+                pass.set_vertex_buffer(0, ellipses.instance_buffer.slice(..));
+                pass.draw(0..6, 0..ellipses.instance_count);
+            }
+        }
         pass.set_stencil_reference(stencil_ref);
         if !self.gpu_selected_wires.is_empty() {
             pass.set_pipeline(if occluded {
-                &self.wire_pipeline
+                &self.wire_selection_pipeline
             } else {
                 &self.wire_xray_pipeline
             });
@@ -2891,7 +3365,7 @@ analytic={:.1} regular={:.1} blocks={:.1}",
         }
         if !self.gpu_selected_block_wires.is_empty() {
             pass.set_pipeline(if occluded {
-                &self.block_wire_pipeline
+                &self.block_wire_selection_pipeline
             } else {
                 &self.block_wire_xray_pipeline
             });
@@ -3503,77 +3977,6 @@ analytic={:.1} regular={:.1} blocks={:.1}",
                             pass.draw_indexed(0..c.transp_index_count, 0, 0..c.instance_count);
                         }
                     }
-                    // Selection / hover highlight reuses index ranges already
-                    // resident in the chunk buffers; hover never uploads geometry.
-                    for kind in [MeshHighlightKind::Selected, MeshHighlightKind::Hover] {
-                        // Hidden-line views keep the depth-only faces colourless;
-                        // visible selected edges are tinted in the pass below.
-                        if hidden_line {
-                            continue;
-                        }
-                        if !self
-                            .mesh_highlight_draws
-                            .iter()
-                            .any(|draw| draw.kind == kind)
-                        {
-                            continue;
-                        }
-                        for draw in self
-                            .mesh_highlight_draws
-                            .iter()
-                            .filter(|draw| draw.kind == kind)
-                        {
-                            let chunk = if draw.range.dynamic {
-                                self.gpu_mesh_dynamic.get(draw.range.chunk)
-                            } else {
-                                self.gpu_mesh_batch.get(draw.range.chunk)
-                            };
-                            let Some(chunk) = chunk else {
-                                continue;
-                            };
-                            if draw.range.index_count == 0 {
-                                continue;
-                            }
-                            pass.set_pipeline(match (kind, chunk.compact_vertices) {
-                                (MeshHighlightKind::Selected, false) => {
-                                    &self.mesh_selected_pipeline
-                                }
-                                (MeshHighlightKind::Selected, true) => {
-                                    &self.mesh_plain_selected_pipeline
-                                }
-                                (MeshHighlightKind::Hover, false) => &self.mesh_hover_pipeline,
-                                (MeshHighlightKind::Hover, true) => &self.mesh_plain_hover_pipeline,
-                            });
-                            pass.set_bind_group(
-                                1,
-                                chunk
-                                    .material_bind_group
-                                    .as_ref()
-                                    .unwrap_or(&self.mesh_default_material_bind_group),
-                                &[],
-                            );
-                            pass.set_vertex_buffer(0, chunk.vertex_buffer.slice(..));
-                            pass.set_vertex_buffer(1, chunk.instance_buffer.slice(..));
-                            if draw.range.transparent {
-                                pass.set_index_buffer(
-                                    chunk.transp_index_buffer.slice(..),
-                                    wgpu::IndexFormat::Uint32,
-                                );
-                            } else {
-                                pass.set_index_buffer(
-                                    chunk.index_buffer.slice(..),
-                                    wgpu::IndexFormat::Uint32,
-                                );
-                            }
-                            pass.draw_indexed(
-                                draw.range.index_start
-                                    ..draw.range.index_start + draw.range.index_count,
-                                0,
-                                draw.range.instance_start
-                                    ..draw.range.instance_start + draw.range.instance_count,
-                            );
-                        }
-                    }
                     // *WithEdges variants: overlay edge segments on top of the shaded
                     // fill in black (mesh_edge_black_pipeline). The LessEqual depth
                     // test keeps the edges visible over the fragments the fill wrote.
@@ -3765,7 +4168,7 @@ analytic={:.1} regular={:.1} blocks={:.1}",
                 let want_solid_with_edges = !hidden_line && !mesh_wireframe && show_3d_edges;
                 let mut black_active = false;
                 pass.set_stencil_reference(stencil_ref);
-                for wire in self.gpu_wires.iter() {
+                for wire in self.gpu_wires.iter().chain(self.gpu_overlay_wires.iter()) {
                     if wire.instance_count == 0 {
                         continue;
                     }
@@ -3799,7 +4202,7 @@ analytic={:.1} regular={:.1} blocks={:.1}",
                 }
                 let mut block_black_active = false;
                 pass.set_pipeline(&self.block_wire_pipeline);
-                for wire in self.gpu_block_wires.iter() {
+                for wire in self.gpu_block_wires.iter().chain(self.gpu_overlay_block_wires.iter()) {
                     if wire.instance_count == 0 || (!show_3d_edges && wire.is_3d_mesh_edge) {
                         continue;
                     }
@@ -3815,9 +4218,9 @@ analytic={:.1} regular={:.1} blocks={:.1}",
                     bind_and_draw_block_wire(&mut pass, wire);
                 }
                 // Analytical GPU circles (instanced screen-space quads)
-                if self.gpu_circles.iter().any(|cg| cg.instance_count > 0) {
+                if self.gpu_circles.iter().chain(&self.gpu_overlay_circles).any(|cg| cg.instance_count > 0) {
                     pass.set_pipeline(&self.circle_pipeline);
-                    for cg in self.gpu_circles.iter() {
+                    for cg in self.gpu_circles.iter().chain(&self.gpu_overlay_circles) {
                         if cg.instance_count > 0 {
                             pass.set_vertex_buffer(0, cg.instance_buffer.slice(..));
                             pass.draw(0..6, 0..cg.instance_count);
@@ -3825,9 +4228,9 @@ analytic={:.1} regular={:.1} blocks={:.1}",
                     }
                 }
                 // Analytical GPU ellipses (instanced screen-space quads)
-                if self.gpu_ellipses.iter().any(|eg| eg.instance_count > 0) {
+                if self.gpu_ellipses.iter().chain(&self.gpu_overlay_ellipses).any(|eg| eg.instance_count > 0) {
                     pass.set_pipeline(&self.ellipse_pipeline);
-                    for eg in self.gpu_ellipses.iter() {
+                    for eg in self.gpu_ellipses.iter().chain(&self.gpu_overlay_ellipses) {
                         if eg.instance_count > 0 {
                             pass.set_vertex_buffer(0, eg.instance_buffer.slice(..));
                             pass.draw(0..6, 0..eg.instance_count);
@@ -3849,8 +4252,8 @@ analytic={:.1} regular={:.1} blocks={:.1}",
             // Selection / rollover text is drawn later with the selected-wire xray
             // overlay, after wipeouts, so normal text cannot hide its own tint.
             if let Some(atlas) = &self.text_atlas_gpu {
-                let have_base = !self.text_gpu.is_empty();
-                let have_blocks = !self.block_text_gpu.is_empty();
+                let have_base = !self.text_gpu.is_empty() || !self.overlay_text_gpu.is_empty();
+                let have_blocks = !self.block_text_gpu.is_empty() || !self.overlay_block_text_gpu.is_empty();
                 if have_base || have_blocks {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("text.render_pass"),
@@ -3883,13 +4286,13 @@ analytic={:.1} regular={:.1} blocks={:.1}",
                     pass.set_bind_group(0, &self.uniform_bind_group, &[]);
                     pass.set_stencil_reference(stencil_ref);
                     pass.set_bind_group(1, &atlas.bind_group, &[]);
-                    for text in &self.text_gpu {
+                    for text in self.text_gpu.iter().chain(&self.overlay_text_gpu) {
                         pass.set_vertex_buffer(0, text.vertex_buffer.slice(..));
                         pass.draw(0..text.vertex_count, 0..1);
                     }
                     if have_blocks {
                         pass.set_pipeline(&self.block_text_pipeline);
-                        for text in &self.block_text_gpu {
+                        for text in self.block_text_gpu.iter().chain(&self.overlay_block_text_gpu) {
                             text.draw(&mut pass);
                         }
                     }
@@ -4114,8 +4517,35 @@ analytic={:.1} regular={:.1} blocks={:.1}",
             .filter(|_| self.has_wire_highlights());
         // After the base resolve, the MSAA color target is available as scratch.
         // Keep the existing depth/stencil and resolve the highlight separately.
-        if let Some((view, _)) = wire_highlight.filter(|_| self.wire_highlight_dirty) {
-            self.render_wire_highlights(encoder, raster, stencil_ref, false, Some(view));
+        if let Some(targets) = wire_highlight.filter(|_| self.wire_highlight_dirty) {
+            self.render_wire_highlights(
+                encoder,
+                raster,
+                stencil_ref,
+                hidden_line || !mesh_wireframe,
+                Some(&targets.mask),
+            );
+            // Per row, the nearest highlighted pixel: the composite finds
+            // the true distance from these in one more short pass.
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("halo_rows.render_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &targets.rows,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.halo_rows_pipeline);
+            pass.set_bind_group(0, &targets.mask_input, &[]);
+            pass.draw(0..6, 0..1);
         }
 
         // ── Blit resolve texture → surface target at surface_dest position ──
@@ -4157,8 +4587,9 @@ analytic={:.1} regular={:.1} blocks={:.1}",
             );
             pass.set_bind_group(0, &self.blit_bind_group, &[]);
             pass.draw(0..6, 0..1);
-            if let Some((_, blit)) = wire_highlight {
-                pass.set_bind_group(0, blit, &[]);
+            if let Some(targets) = wire_highlight {
+                pass.set_pipeline(&self.glow_pipeline);
+                pass.set_bind_group(0, &targets.rows_input, &[]);
                 pass.draw(0..6, 0..1);
             }
         }
@@ -4212,6 +4643,54 @@ analytic={:.1} regular={:.1} blocks={:.1}",
                     wire.first_instance..wire.first_instance + wire.instance_count,
                 );
             }
+            if self
+                .gpu_preview_block_wires
+                .iter()
+                .any(|wire| wire.instance_count > 0)
+            {
+                pass.set_pipeline(&self.block_wire_preview_overlay_pipeline);
+                for wire in &self.gpu_preview_block_wires {
+                    if wire.instance_count > 0 {
+                        bind_and_draw_block_wire(&mut pass, wire);
+                    }
+                }
+            }
+            if self
+                .gpu_preview_circles
+                .iter()
+                .any(|circle| circle.instance_count > 0)
+            {
+                pass.set_pipeline(&self.circle_preview_overlay_pipeline);
+                for circle in &self.gpu_preview_circles {
+                    if circle.instance_count > 0 {
+                        pass.set_vertex_buffer(0, circle.instance_buffer.slice(..));
+                        pass.draw(0..6, 0..circle.instance_count);
+                    }
+                }
+            }
+            if self
+                .gpu_preview_ellipses
+                .iter()
+                .any(|ellipse| ellipse.instance_count > 0)
+            {
+                pass.set_pipeline(&self.ellipse_preview_overlay_pipeline);
+                for ellipse in &self.gpu_preview_ellipses {
+                    if ellipse.instance_count > 0 {
+                        pass.set_vertex_buffer(0, ellipse.instance_buffer.slice(..));
+                        pass.draw(0..6, 0..ellipse.instance_count);
+                    }
+                }
+            }
+            if let Some(atlas) = &self.text_atlas_gpu {
+                if !self.text_preview_gpu.is_empty() {
+                    pass.set_pipeline(&self.text_preview_overlay_pipeline);
+                    pass.set_bind_group(1, &atlas.bind_group, &[]);
+                    for text in &self.text_preview_gpu {
+                        pass.set_vertex_buffer(0, text.vertex_buffer.slice(..));
+                        pass.draw(0..text.vertex_count, 0..1);
+                    }
+                }
+            }
         }
     }
 
@@ -4231,6 +4710,10 @@ analytic={:.1} regular={:.1} blocks={:.1}",
         self.dense_highlight_consts.clear();
         self.cached_epoch = (u64::MAX, u64::MAX, u64::MAX);
         self.cached_wire_id = u64::MAX;
+        self.cached_arena_id = u64::MAX;
+        self.overlay_id = u64::MAX;
+        self.analytic_key = u64::MAX;
+        self.analytic_own = false;
         self.cached_selection = (u64::MAX, u64::MAX);
         self.cached_hover_generation = None;
         self.hover_text_gpu_cache = None;
@@ -4240,11 +4723,13 @@ analytic={:.1} regular={:.1} blocks={:.1}",
         self.cached_solid_visibility = (u64::MAX, [u32::MAX; 3], u64::MAX);
         self.cached_hatch_source = None;
         self.cached_preview_hatch_source = None;
+        self.cached_selection_hatch_source = None;
         self.cached_wipeout_source = None;
         self.cached_image_source = None;
         self.cached_point_cloud_source = None;
         self.cached_text_source = None;
         self.cached_selected_annotation_source = None;
+        self.cached_selected_extra = None;
         self.cached_mesh_source = None;
         self.cached_face3d_source = None;
         self.cached_face3d_depth_source = None;
@@ -4304,6 +4789,10 @@ analytic={:.1} regular={:.1} blocks={:.1}",
         self.gpu_block_wires = std::sync::Arc::new(Vec::new());
         self.gpu_circles = std::sync::Arc::new(Vec::new());
         self.gpu_ellipses = std::sync::Arc::new(Vec::new());
+        self.gpu_overlay_wires.clear();
+        self.gpu_overlay_block_wires.clear();
+        self.gpu_overlay_circles.clear();
+        self.gpu_overlay_ellipses.clear();
         self.wire_handle_index = std::sync::Arc::new(rustc_hash::FxHashMap::default());
         self.wire_arena = None;
         self.wire_arena_mesh = None;
@@ -4323,6 +4812,10 @@ analytic={:.1} regular={:.1} blocks={:.1}",
         self.gpu_preview_block_wires.clear();
         self.gpu_preview_circles.clear();
         self.gpu_preview_ellipses.clear();
+        self.gpu_halo_wires.clear();
+        self.gpu_halo_circles.clear();
+        self.gpu_halo_ellipses.clear();
+        self.cached_halo_source = None;
         self.hatch_gpu.clear();
         self.hatch_translucent_gpu.clear();
         self.gpu_wipeouts.clear();
@@ -4351,6 +4844,8 @@ analytic={:.1} regular={:.1} blocks={:.1}",
         self.text_atlas_revision = 0;
         self.text_gpu.clear();
         self.block_text_gpu.clear();
+        self.overlay_text_gpu.clear();
+        self.overlay_block_text_gpu.clear();
         self.block_text_highlight_gpu.clear();
         self.text_highlight_gpu.clear();
         self.text_preview_gpu.clear();
@@ -4408,10 +4903,16 @@ analytic={:.1} regular={:.1} blocks={:.1}",
         if !separate {
             self.wire_highlight_target = None;
         } else if self.wire_highlight_target.is_none() && self.has_wire_highlights() {
-            let view = create_resolve_texture(device, self.alloc_size, self.surface_format)
+            let mask = create_resolve_texture(device, self.alloc_size, self.surface_format)
                 .create_view(&wgpu::TextureViewDescriptor::default());
-            let blit = self.resolve_blit_bind_group(device, &view);
-            self.wire_highlight_target = Some((view, blit));
+            let rows = create_resolve_texture(device, self.alloc_size, HALO_ROWS_FORMAT)
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            self.wire_highlight_target = Some(HaloTargets {
+                mask_input: self.resolve_blit_bind_group(device, &mask),
+                rows_input: self.resolve_blit_bind_group(device, &rows),
+                mask,
+                rows,
+            });
             self.wire_highlight_dirty = true;
         }
     }
@@ -4749,10 +5250,9 @@ impl Pipeline {
         bytes.render_targets = counter.texture(self.depth_view.texture())
             + counter.texture(self.msaa_view.texture())
             + counter.texture(self.resolve_view.texture())
-            + self
-                .wire_highlight_target
-                .as_ref()
-                .map_or(0, |(view, _)| counter.texture(view.texture()));
+            + self.wire_highlight_target.as_ref().map_or(0, |targets| {
+                counter.texture(targets.mask.texture()) + counter.texture(targets.rows.texture())
+            });
         bytes.text_atlas = self
             .text_atlas_gpu
             .as_ref()
@@ -4917,10 +5417,29 @@ impl MultiPipeline {
         const IDLE_FRAMES: u64 = 64;
         // Other shader widgets may prepare later in this frame. Keep every
         // slot used in this or the previous frame, even under memory pressure.
+        // Idle slots still owning a wire arena (another layout's, or the
+        // Model's while a layout is shown) are kept up to this many, the most
+        // recently used: going back to them then needs no rebuild of the
+        // drawing on the GPU (~200 ms for a million segments). Viewports
+        // showing the same content share one arena, so few slots own one.
+        const KEPT_IDLE_ARENAS: usize = 4;
         let idle_frames = if urgent { 2 } else { IDLE_FRAMES };
+        let kept_arenas: Vec<usize> = if urgent {
+            Vec::new()
+        } else {
+            let mut owners: Vec<usize> = (0..self.inners.len())
+                .filter(|index| !reserved.contains(index))
+                .filter(|&index| {
+                    self.inners[index].wire_arena.is_some() || self.inners[index].wire_arena_mesh.is_some()
+                })
+                .collect();
+            owners.sort_unstable_by_key(|&index| std::cmp::Reverse(self.slot_last_used[index]));
+            owners.truncate(KEPT_IDLE_ARENAS);
+            owners
+        };
         let mut released = 0;
         for index in 0..self.inners.len() {
-            if reserved.contains(&index) {
+            if reserved.contains(&index) || kept_arenas.contains(&index) {
                 continue;
             }
             let idle = self.slot_clock.saturating_sub(self.slot_last_used[index]);
@@ -5036,6 +5555,14 @@ fn draw_order_options(compare: wgpu::CompareFunction) -> wgpu::PipelineCompilati
     }
 }
 
+/// Pixels the selection pass draws a highlighted line in front of where it
+/// lies, in an orthographic view (`selection_pull` in the wire shaders).
+/// Without it the highlight of a solid's edge ties in depth with the same
+/// edge as a style with edges draws it, and loses part of its pixels;
+/// where the outline is thinned (`outline_detail`) its chords cut inside a
+/// curve by up to half a pixel and would lose all of them.
+const SELECTION_PULL: f64 = 1.0;
+
 /// Format of the mesh depth target, `Pipeline::mesh_depth_view`.
 /// Share of the draw order the 3-D wireframe keeps. That style lets true
 /// depth decide between objects at different heights, so the order has to
@@ -5077,6 +5604,19 @@ fn create_depth_texture(device: &wgpu::Device, size: Size<u32>) -> wgpu::Texture
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     })
+}
+
+/// Row-distance buffer of the hover / selection halo.
+const HALO_ROWS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+/// The highlight overlay (`mask`, the highlighted objects in their
+/// highlight colour) and the per-row nearest-highlight buffer the halo
+/// composite reads (`rows`), each with the bind group that samples it.
+struct HaloTargets {
+    mask: wgpu::TextureView,
+    rows: wgpu::TextureView,
+    mask_input: wgpu::BindGroup,
+    rows_input: wgpu::BindGroup,
 }
 
 fn create_resolve_texture(
@@ -5170,6 +5710,152 @@ pub struct MultiPipeline {
             std::sync::Arc<Vec<EllipseGpu>>,
         ),
     >,
+    /// Arenas built ahead on a worker (see [`ArenaPool`]).
+    pub arena_pool: ArenaPool,
+}
+
+/// Wire content a viewport will draw before long (a sheet prepared after the
+/// drawing opened), whose GPU arena is built ahead on a worker.
+pub struct ArenaPrewarmRequest {
+    /// The viewport's `wire_content_id` for this content.
+    pub content_id: u64,
+    pub depth_generation: u64,
+    pub wires: std::sync::Arc<Vec<crate::scene::WireModel>>,
+    pub depths: std::sync::Arc<rustc_hash::FxHashMap<u64, [f32; 2]>>,
+    /// The drawing's 3D faces, drawn apart from these wires (as the view
+    /// splits them off before building the arena).
+    pub face3d: std::sync::Arc<rustc_hash::FxHashSet<u64>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+static ARENA_PREWARM_REQUESTS: std::sync::Mutex<Vec<ArenaPrewarmRequest>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Ask the renderer to build `request`'s arena ahead (see [`ArenaPool`]).
+pub fn request_arena_prewarm(request: ArenaPrewarmRequest) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Ok(mut requests) = ARENA_PREWARM_REQUESTS.lock() {
+        requests.push(request);
+        // Only the latest few: each one is a full copy of a model on the GPU.
+        let excess = requests.len().saturating_sub(ArenaPool::KEPT);
+        requests.drain(..excess);
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = request;
+}
+
+/// Wire arenas built on a worker for content no viewport has drawn yet. The
+/// first frame of a sheet used to build each one on the render thread
+/// (~180 ms for a large model); a slot that finds its exact content here,
+/// under the same draw-depth generation, takes it instead.
+#[derive(Default)]
+pub struct ArenaPool {
+    #[allow(clippy::type_complexity)]
+    ready: std::sync::Arc<
+        std::sync::Mutex<Vec<(u64, u64, iced::time::Instant, wire_arena::PersistentWireArena)>>,
+    >,
+    pending: rustc_hash::FxHashSet<(u64, u64)>,
+}
+
+impl ArenaPool {
+    #[cfg(not(target_arch = "wasm32"))]
+    const KEPT: usize = 2;
+    /// An arena nobody took by then is let go.
+    const LIFETIME: std::time::Duration = std::time::Duration::from_secs(120);
+
+    /// Start the arenas asked for since the last frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn start(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, const_bgl: Option<&wgpu::BindGroupLayout>) {
+        let requests = match ARENA_PREWARM_REQUESTS.lock() {
+            Ok(mut requests) if !requests.is_empty() => std::mem::take(&mut *requests),
+            _ => return,
+        };
+        // The packed (WebGL-style) arena is not built ahead.
+        let Some(const_bgl) = const_bgl else {
+            return;
+        };
+        for request in requests {
+            let key = (request.content_id, request.depth_generation);
+            if !self.pending.insert(key) {
+                continue;
+            }
+            let (device, queue, const_bgl) = (device.clone(), queue.clone(), const_bgl.clone());
+            let ready = std::sync::Arc::clone(&self.ready);
+            let spawned = std::thread::Builder::new().name("ocs-arena-prewarm".into()).spawn(move || {
+                let started = iced::time::Instant::now();
+                // The wires the view draws in the arena: without the 3D faces
+                // (`split_face3d_wires_with_handles` in the view's build).
+                let others = (!request.face3d.is_empty()
+                    && request.wires.iter().any(|wire| {
+                        wire.name.parse::<u64>().ok().is_some_and(|value| request.face3d.contains(&value))
+                    }))
+                .then(|| crate::scene::view::render::split_face3d_wires_with_handles(&request.wires, &request.face3d).1);
+                let source = others.as_deref().unwrap_or(&request.wires);
+                let (regular, _mesh) = wire_arena::split_wires(source);
+                let arena = wire_arena::PersistentWireArena::build(
+                    &device,
+                    &queue,
+                    &regular,
+                    &request.depths,
+                    Some(&const_bgl),
+                    false,
+                );
+                if crate::perf::enabled() {
+                    crate::perf_record!(
+                        "[perf] arena-prewarm built {:.1}ms content={} ok={}",
+                        started.elapsed().as_secs_f64() * 1000.0,
+                        key.0,
+                        arena.is_some()
+                    );
+                }
+                if let (Some(arena), Ok(mut ready)) = (arena, ready.lock()) {
+                    ready.push((key.0, key.1, iced::time::Instant::now(), arena));
+                    let excess = ready.len().saturating_sub(Self::KEPT);
+                    ready.drain(..excess);
+                }
+            });
+            if spawned.is_err() {
+                self.pending.remove(&key);
+            }
+        }
+    }
+
+    /// The arena built ahead for exactly this content, if there is one.
+    pub fn take(&mut self, content_id: u64, depth_generation: u64) -> Option<wire_arena::PersistentWireArena> {
+        let mut ready = self.ready.lock().ok()?;
+        ready.retain(|(_, _, built, _)| built.elapsed() < Self::LIFETIME);
+        let position = ready
+            .iter()
+            .position(|(content, depth, _, _)| *content == content_id && *depth == depth_generation)?;
+        self.pending.remove(&(content_id, depth_generation));
+        let (_, _, _, arena) = ready.remove(position);
+        if crate::perf::enabled() {
+            crate::perf_record!("[perf] arena-prewarm taken content={content_id}");
+        }
+        Some(arena)
+    }
+}
+
+/// [`Pipeline::analytic_copy`].
+pub struct AnalyticCopy {
+    blocks: std::sync::Arc<Vec<BlockWireGpu>>,
+    circles: std::sync::Arc<Vec<CircleGpu>>,
+    ellipses: std::sync::Arc<Vec<EllipseGpu>>,
+    by_handle: rustc_hash::FxHashMap<document::Handle, analytic_slots::HandleSlots>,
+    block_buffers: Vec<wgpu::Buffer>,
+    shapes: Vec<Vec<[f32; 3]>>,
+    depth_generation: u64,
+    contributors: wire_arena::ContributorSet,
+    partition_depth_generation: u64,
+}
+
+/// Another slot's wire arena, drawn by a slot that shows the same content
+/// (see `slot_and_owner` in the view's prepare).
+#[derive(Clone, Copy)]
+pub struct LentArena<'a> {
+    pub arena: &'a wire_arena::PersistentWireArena,
+    pub content_id: u64,
+    pub depth_generation: u64,
 }
 
 impl MultiPipeline {
@@ -5177,8 +5863,16 @@ impl MultiPipeline {
     pub fn ensure_len(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, n: usize) {
         let n = n.max(1);
         while self.inners.len() < n {
+            let started = crate::perf::enabled().then(iced::time::Instant::now);
             self.inners.push(Pipeline::new(device, queue, self.format));
             self.slot_last_used.push(0);
+            if let Some(started) = started {
+                crate::perf_record!(
+                    "[perf] pipeline-slot-new {:.1}ms slots={}",
+                    started.elapsed().as_secs_f64() * 1000.0,
+                    self.inners.len()
+                );
+            }
         }
     }
 
@@ -5499,6 +6193,7 @@ impl MultiPipeline {
             gpu_clean_frames: 0,
             mesh_batch_cache: Default::default(),
             wire_buffer_cache: rustc_hash::FxHashMap::default(),
+            arena_pool: ArenaPool::default(),
         }
     }
 }
@@ -5521,6 +6216,7 @@ impl iced::widget::shader::Pipeline for MultiPipeline {
             gpu_clean_frames: 0,
             mesh_batch_cache: Default::default(),
             wire_buffer_cache: rustc_hash::FxHashMap::default(),
+            arena_pool: ArenaPool::default(),
         }
     }
 }
@@ -5567,4 +6263,112 @@ mod depth_limit_tests {
         assert_eq!(super::round_up_tex(9000, 8192), 8192);
         assert_eq!(super::round_up_tex(u32::MAX, 8192), 8192);
     }
+}
+
+
+/// GPU objects built once per device: every viewport slot builds the same
+/// ~40 shaders and their pipelines, which took ~85 ms for each new viewport
+/// on its first frame. They are immutable, so slots share them. The key is
+/// the whole descriptor as `Debug` prints it, GPU objects in it by their id;
+/// only the current device's objects are kept, another device replaces them.
+#[derive(Default)]
+struct SharedGpuObjects {
+    shaders: rustc_hash::FxHashMap<u64, wgpu::ShaderModule>,
+    bind_group_layouts: rustc_hash::FxHashMap<u64, wgpu::BindGroupLayout>,
+    pipeline_layouts: rustc_hash::FxHashMap<u64, wgpu::PipelineLayout>,
+    render_pipelines: rustc_hash::FxHashMap<u64, wgpu::RenderPipeline>,
+}
+
+fn with_shared_gpu_objects<T>(
+    device: &wgpu::Device,
+    key: &dyn std::fmt::Debug,
+    pick: impl Fn(&mut SharedGpuObjects) -> &mut rustc_hash::FxHashMap<u64, T>,
+    create: impl FnOnce() -> T,
+) -> T
+where
+    T: Clone,
+{
+    use std::hash::Hasher;
+    // Kill-switch: `OCS_NO_SHARED_GPU` builds every object afresh, to tell a
+    // fault of the sharing from one of the objects.
+    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *DISABLED.get_or_init(|| std::env::var_os("OCS_NO_SHARED_GPU").is_some()) {
+        return create();
+    }
+    // Per thread: GPU objects are made on the render thread, and on the web
+    // a device cannot cross threads at all.
+    thread_local! {
+        static OBJECTS: std::cell::RefCell<Option<(wgpu::Device, SharedGpuObjects)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let mut hasher = rustc_hash::FxHasher::default();
+    {
+        use std::fmt::Write;
+        struct Feed<'a>(&'a mut rustc_hash::FxHasher);
+        impl Write for Feed<'_> {
+            fn write_str(&mut self, text: &str) -> std::fmt::Result {
+                self.0.write(text.as_bytes());
+                Ok(())
+            }
+        }
+        let _ = write!(Feed(&mut hasher), "{key:?}");
+    }
+    let hash = hasher.finish();
+    let cached = OBJECTS.with_borrow_mut(|objects| {
+        if objects.as_ref().is_none_or(|(owner, _)| owner != device) {
+            *objects = Some((device.clone(), SharedGpuObjects::default()));
+        }
+        objects.as_mut().and_then(|(_, shared)| pick(shared).get(&hash).cloned())
+    });
+    if let Some(object) = cached {
+        return object;
+    }
+    // Created outside the borrow: creating an object may build another.
+    let object = create();
+    OBJECTS.with_borrow_mut(|objects| {
+        if let Some((_, shared)) = objects.as_mut() {
+            pick(shared).insert(hash, object.clone());
+        }
+    });
+    object
+}
+
+pub(crate) fn shared_shader_module(
+    device: &wgpu::Device,
+    descriptor: wgpu::ShaderModuleDescriptor<'_>,
+) -> wgpu::ShaderModule {
+    let key = match &descriptor.source {
+        wgpu::ShaderSource::Wgsl(source) => (descriptor.label, source.clone()),
+        _ => return device.create_shader_module(descriptor),
+    };
+    with_shared_gpu_objects(device, &key, |shared| &mut shared.shaders, || {
+        device.create_shader_module(descriptor)
+    })
+}
+
+pub(crate) fn shared_bind_group_layout(
+    device: &wgpu::Device,
+    descriptor: &wgpu::BindGroupLayoutDescriptor<'_>,
+) -> wgpu::BindGroupLayout {
+    with_shared_gpu_objects(device, descriptor, |shared| &mut shared.bind_group_layouts, || {
+        device.create_bind_group_layout(descriptor)
+    })
+}
+
+pub(crate) fn shared_pipeline_layout(
+    device: &wgpu::Device,
+    descriptor: &wgpu::PipelineLayoutDescriptor<'_>,
+) -> wgpu::PipelineLayout {
+    with_shared_gpu_objects(device, descriptor, |shared| &mut shared.pipeline_layouts, || {
+        device.create_pipeline_layout(descriptor)
+    })
+}
+
+pub(crate) fn shared_render_pipeline(
+    device: &wgpu::Device,
+    descriptor: &wgpu::RenderPipelineDescriptor<'_>,
+) -> wgpu::RenderPipeline {
+    with_shared_gpu_objects(device, descriptor, |shared| &mut shared.render_pipelines, || {
+        device.create_render_pipeline(descriptor)
+    })
 }

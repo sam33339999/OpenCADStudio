@@ -350,6 +350,55 @@ fn ortho_in_a_3d_view_runs_up_the_z_axis_and_keeps_that_level() {
     assert!((across.x - 30.0).abs() < 0.5, "{across:?}");
 }
 
+/// #4230: with ORTHO on, the dimension line went where the cursor is only
+/// while the cursor was further below the second extension-line origin than
+/// across from it. Once it was further across, ORTHO drew the point back onto
+/// the horizontal through that origin, and the dimension line sat on the edge
+/// it measures. The origins are still drafted with ORTHO.
+#[test]
+fn ortho_leaves_the_dimension_line_where_the_cursor_is() {
+    for command in ["DIMLINEAR", "DIMALIGNED"] {
+        let mut app = drawing_app(command);
+        app.drafting_settings.ortho_mode = true;
+        let click = |app: &mut OpenCADStudio, aim: glam::DVec3| {
+            let at = screen(app, aim);
+            move_to(app, at);
+            let _ = app.update(Message::Viewport(ViewportMsg::LeftPressAt(at)));
+            let _ = app.update(Message::Viewport(ViewportMsg::LeftRelease));
+            app.point_input.last_point.unwrap()
+        };
+        let first = click(&mut app, glam::DVec3::ZERO);
+        let second = click(&mut app, glam::DVec3::new(100.0, 3.0, 0.0));
+        assert!(
+            (second.y - first.y).abs() < 1e-9,
+            "{command}: the second origin is drafted: {second:?}"
+        );
+        let i = app.active_tab;
+        for aim in [glam::DVec3::new(90.0, -30.0, 0.0), glam::DVec3::new(40.0, -20.0, 0.0)] {
+            let at = screen(&app, aim);
+            move_to(&mut app, at);
+            let cursor = app.tabs[i].last_cursor_world;
+            assert!((cursor.y - aim.y).abs() < 0.5, "{command}: {aim:?} -> {cursor:?}");
+        }
+        let _ = click(&mut app, glam::DVec3::new(40.0, -20.0, 0.0));
+        let lines: Vec<f64> = app.tabs[i]
+            .scene
+            .session
+            .document
+            .entities()
+            .filter_map(|entity| match entity {
+                document::EntityType::Dimension(dimension) => Some(dimension.base().definition_point.y),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines.len(), 1, "{command}: {lines:?}");
+        assert!(
+            (lines[0] + 20.0).abs() < 0.5,
+            "{command}: the dimension line is at y = -20: {lines:?}"
+        );
+    }
+}
+
 #[test]
 fn rapid_drawing_zigzag_uses_button_positions_without_hover_or_duplicate_release() {
     for command in ["LINE", "PLINE"] {
@@ -494,7 +543,7 @@ fn drawing_preview_keeps_the_new_object_colour_on_full_and_fast_passes() {
 /// command ended. A move during a command asks for the index itself.
 #[test]
 fn a_move_during_a_command_asks_for_the_interaction_index() {
-    use crate::modules::draw::layers::layoff::LayerOffCommand;
+    use crate::modules::draw::select::SelectObjectsCommand;
     use document::{entities::Line, types::Vector3, EntityType};
 
     let mut app = OpenCADStudio::new_for_test();
@@ -511,7 +560,7 @@ fn a_move_during_a_command_asks_for_the_interaction_index() {
                 Vector3::new(10.0, y, 0.0),
             )));
     }
-    app.tabs[i].active_cmd = Some(Box::new(LayerOffCommand::default()));
+    app.tabs[i].active_cmd = Some(Box::new(SelectObjectsCommand::new("LAYOFF")));
     assert!(app.interaction_index.active_interaction_index.is_none());
 
     let _ = app.on_viewport_move(iced::Point::new(400.0, 300.0));

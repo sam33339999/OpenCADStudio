@@ -271,6 +271,36 @@ impl OpenCADStudio {
             .collect();
     }
 
+    /// Write a deferred rigid group drag into the document: the members
+    /// still sit where the document last had them, while the grip has been
+    /// carried to `last_world`. Afterwards the drag is an ordinary live one.
+    pub(in crate::app) fn flush_rigid_grip_drag(&mut self) {
+        if !self.grip_edit.grip_rigid_deferred {
+            return;
+        }
+        self.grip_edit.grip_rigid_deferred = false;
+        let i = self.active_tab;
+        let Some(grip) = self.tabs[i].active_grip.clone() else {
+            return;
+        };
+        let delta = grip.last_world - self.grip_edit.grip_rigid_doc_world;
+        self.grip_edit.grip_rigid_doc_world = grip.last_world;
+        if delta == glam::DVec3::ZERO {
+            return;
+        }
+        for target in &grip.targets {
+            let apply = if target.is_translate {
+                crate::scene::model::object::GripApply::Translate(delta)
+            } else {
+                crate::scene::model::object::GripApply::Absolute(target.last_world)
+            };
+            self.tabs[i].scene.apply_grip(target.handle, target.grip_id, apply);
+        }
+        self.solve_grip_constraints(i, &grip);
+        self.tabs[i].dirty = true;
+        self.refresh_selected_grips();
+    }
+
     pub(in crate::app) fn cancel_active_grip_edit(&mut self) -> bool {
         let i = self.active_tab;
         self.grip_edit.grip_engage_press = None;
@@ -394,6 +424,8 @@ impl OpenCADStudio {
         self.grip_edit.grip_reference_wires.clear();
         self.grip_edit.grip_text_verts.clear();
         self.grip_edit.grip_text_slide = false;
+        self.grip_edit.grip_rigid_translate = false;
+        self.grip_edit.grip_rigid_deferred = false;
         self.tabs[i].scene.clear_preview_wire();
         self.tabs[i].snap_result = None;
         self.refresh_selected_grips();
@@ -976,10 +1008,12 @@ impl OpenCADStudio {
         let ucs_face_pick = command.is_some_and(|command| {
             command.name() == "UCS" && command.entity_pick_options().is_some_and(|c| c.entity_pick_uses_surface_point())
         });
+        // Not while the command picks an object or a part of one: the face
+        // it would align to is a drawing command's first point's.
         let dynamic = self.prefs.dynamic_ucs
             && self.drafting_settings.dynamic_ucs_restore.is_none()
             && self.point_input.last_point.is_none()
-            && command.is_some_and(|command| dynamic_ucs_applies(command.name()));
+            && command.is_some_and(|command| dynamic_ucs_applies(command.name()) && !command.needs_entity_pick());
         let wanted = self.tabs[i].editing_model_space() && (ucs_face_pick || dynamic);
         let at = wanted.then(|| {
             let (vw, vh) = self.tabs[i].scene.selection.borrow().view.vp_size;
@@ -2174,49 +2208,8 @@ impl OpenCADStudio {
             return Some(Task::none());
         }
 
-        // The selectable objects of the current space: those drawn with wires,
-        // and fills (hatches have no wire of their own).
-        let space_objects = || -> Vec<Handle> {
-            let scene = &self.tabs[i].scene;
-            let space = scene.interaction_block_handle();
-            let mut handles: Vec<Handle> = scene
-                .entity_wires()
-                .iter()
-                .filter_map(|w| crate::scene::Scene::handle_from_wire_name(&w.name))
-                .collect();
-            let fills: Vec<Handle> = scene
-                .models.hatches
-                .keys()
-                .copied()
-                .filter(|h| {
-                    !handles.contains(h)
-                        && scene.session.document.get_entity(*h).is_some_and(|e| {
-                            let owner = e.common().owner_handle;
-                            owner == space || owner.is_null()
-                        })
-                })
-                .collect();
-            handles.extend(fills);
-            handles
-        };
-        let add: Vec<Handle> = match kw.as_str() {
-            // Every selectable object of the current space.
-            "ALL" => space_objects(),
-            "P" | "PREVIOUS" => self.tabs[i]
-                .prev_selection
-                .iter()
-                .copied()
-                .filter(|&h| self.tabs[i].scene.session.document.get_entity(h).is_some())
-                .collect(),
-            // Highest handle among the selectable wires of the current space —
-            // handles are handed out monotonically, so that is the most
-            // recently created object.
-            "L" | "LAST" => space_objects()
-                .into_iter()
-                .max_by_key(|h| h.value())
-                .into_iter()
-                .collect(),
-            _ => return None,
+        let Some(add) = self.resolve_selection_keyword_handles(i, &kw) else {
+            return None;
         };
         if add.is_empty() {
             self.command_line.push_info(
@@ -2251,15 +2244,70 @@ impl OpenCADStudio {
         Some(self.feed_command(StepInput::SelectionComplete(handles)))
     }
 
+    /// Resolve `ALL`, `L`/`LAST`, or `P`/`PREVIOUS` in tab `i`. Returns `None`
+    /// for any other token.
+    pub(in crate::app) fn resolve_selection_keyword_handles(
+        &self,
+        i: usize,
+        kw: &str,
+    ) -> Option<Vec<Handle>> {
+        // The selectable objects of the current space: those drawn with wires,
+        // and fills (hatches have no wire of their own).
+        let space_objects = || -> Vec<Handle> {
+            let scene = &self.tabs[i].scene;
+            let space = scene.interaction_block_handle();
+            let mut handles: Vec<Handle> = scene
+                .entity_wires()
+                .iter()
+                .filter_map(|w| crate::scene::Scene::handle_from_wire_name(&w.name))
+                .collect();
+            let fills: Vec<Handle> = scene
+                .models
+                .hatches
+                .keys()
+                .copied()
+                .filter(|h| {
+                    !handles.contains(h)
+                        && scene.session.document.get_entity(*h).is_some_and(|e| {
+                            let owner = e.common().owner_handle;
+                            owner == space || owner.is_null()
+                        })
+                })
+                .collect();
+            handles.extend(fills);
+            handles
+        };
+        match kw.trim().trim_start_matches('_').to_ascii_uppercase().as_str() {
+            // Every selectable object of the current space.
+            "ALL" => Some(space_objects()),
+            "P" | "PREVIOUS" => Some(
+                self.tabs[i]
+                    .prev_selection
+                    .iter()
+                    .copied()
+                    .filter(|&h| self.tabs[i].scene.session.document.get_entity(h).is_some())
+                    .collect(),
+            ),
+            // Highest handle among the selectable wires of the current space —
+            // handles are handed out monotonically, so that is the most
+            // recently created object.
+            "L" | "LAST" => Some(
+                space_objects()
+                    .into_iter()
+                    .max_by_key(|h| h.value())
+                    .into_iter()
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
+
     /// The prompt a box clicked in empty space shows while it waits for its
     /// opposite corner: the corner, or a Fence / WPolygon / CPolygon that
     /// starts from the clicked point.
     pub(in crate::app) fn push_box_corner_prompt(&mut self) {
-        self.command_line.push_info(&Self::box_corner_prompt());
-    }
-
-    fn box_corner_prompt() -> String {
-        crate::t!("Specify opposite corner or [Fence/WPolygon/CPolygon]:").into_owned()
+        self.command_line
+            .push_info(&crate::command::box_corner_prompt());
     }
 
     /// Whether a clicked box waits for its opposite corner where a Fence,
@@ -2291,15 +2339,10 @@ impl OpenCADStudio {
     pub(in crate::app) fn box_corner_step(
         &self,
     ) -> Option<(String, Vec<crate::command::CmdOption>)> {
-        use crate::command::CmdOption;
         self.box_corner_prompt_pending().then(|| {
             (
-                Self::box_corner_prompt(),
-                vec![
-                    CmdOption::new(crate::t!("Fence").as_ref(), "F"),
-                    CmdOption::new(crate::t!("WPolygon").as_ref(), "WP"),
-                    CmdOption::new(crate::t!("CPolygon").as_ref(), "CP"),
-                ],
+                crate::command::box_corner_prompt(),
+                crate::command::box_corner_options(),
             )
         })
     }
@@ -2504,7 +2547,7 @@ impl OpenCADStudio {
             // the most recently created object, as the selection's Last.
             let handle = self.tabs[i]
                 .scene
-                .entity_wires()
+                .whole_hit_test_wires()
                 .iter()
                 .filter_map(|w| crate::scene::Scene::handle_from_wire_name(&w.name))
                 .max_by_key(|h| h.value())

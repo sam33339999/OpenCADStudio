@@ -342,6 +342,10 @@ options =
     .right-click-mode-shortcut-menu = 바로 가기 메뉴
     .right-click-mode-time-sensitive = 시간 민감 (짧은 클릭 = Enter)
     .right-click-mode-enter-first = 먼저 Enter, 두 번째 클릭 = 메뉴
+    .caption = OPTIONS
+    .unapplied = Unapplied changes
+    .restore-ask = Every setting goes back to its default. Your recent files stay. Nothing is saved until you press Apply or OK.
+    .restore-go = Restore
 
 command-line =
     .ready = Open CAD Studio가 준비되었습니다.
@@ -606,6 +610,10 @@ command-copy =
         } | 배열 | Enter=완료 | 베이스 { $x },{ $y }]:
     .displacement = COPY  변위 지정:
     .mode = COPY  복사 모드 옵션 입력 [Single/Multiple] <Multiple>:
+    .measure-distance = COPY  Enter the distance between copies:
+    .measure-target = COPY  Specify the point to copy towards, one copy every { $distance }  [base { $x },{ $y }]:
+    .divide-count = COPY  Enter the number of copies to divide the distance into:
+    .divide-target = COPY  Specify the point to divide into { $count } copies  [base { $x },{ $y }]:
 
 common =
     .dcdisplay-usage = 사용법: DCDISPLAY [표시|숨기기]
@@ -3117,6 +3125,7 @@ inquiry =
     .k-n =   __ocs_fmt_0__: __ocs_fmt_1__
     .v = = __ocs_fmt_0__
     .addselected-creating-a-new-kind-is-not-support = ADDSELECTED: 새 __ocs_fmt_0__ 생성은 지원되지 않습니다.
+    .addselected-block-not-defined = ADDSELECTED: block "__ocs_fmt_0__" is not defined in this drawing.
     .addselected-selected-object-not-found = ADDSELECTED: 선택한 개체를 찾을 수 없습니다.
     .add-selected-drawing-a-new-kind-on-layer-layer = 선택 항목 추가: "__ocs_fmt_1__" 레이어에 새 __ocs_fmt_0__를 그립니다.
     .angle-angle = 각도 = __ocs_arg_angle__°
@@ -3866,6 +3875,8 @@ modify =
     .displacement = 변위
     .mode-keyword = 모드
     .array-keyword = 배열
+    .measure-keyword = mEasure
+    .divide-keyword = dIvide
     .use-first-point-as-displacement = 첫 번째 점을 변위로 사용
     .offset-erase-source-object-after-offsetting = OFFSET  Erase source object after offsetting? [Yes/No] <__ocs_arg_d__>:
     .offset-enter-layer-option-for-offset-objects = OFFSET  Enter layer option for offset objects [Current/Source] <__ocs_arg_d__>:
@@ -6227,6 +6238,7 @@ properties =
     .rasterimage = 래스터 이미지
     .reactor = 원자로
     .records = 기록
+    .record-fields = Record Fields
     .reflection-map = 반사 맵
     .reflectivity = 반사율
     .refraction = 굴절
@@ -8098,6 +8110,10 @@ ole-props =
     .create-new = a new object needs its own application; choose Create from File.
     .preview-unavailable = Page preview unavailable
     .open-package = 포함된 파일 { $name }을(를) 여시겠습니까? 해당 형식의 프로그램에서 열리며 이 컴퓨터에서 코드를 실행할 수 있습니다. 이 도면을 신뢰하는 경우에만 여십시오. [Yes/No] <No>:
+    .ctx-open = Open OLE Object
+    .ctx-export = Export OLE Object...
+    .ctx-to-table = Convert OLE to Table
+    .erase-source = Erase source OLE object? [Yes/No] <Yes>:
 docx-drop =
     .title = Add Word Document
     .import = Import page
@@ -8144,6 +8160,7 @@ dgn-import =
     .nothing-to-import = The DGN model has nothing that can be imported.
 
 ifc2plan =
+    .geometry-warning = Geometry warning. You can still create a plan. Check the geometry; details are in the command history.
     .reference-files = CAD and IFC files
     .web-source-registered = IFC 원본 "{ $name }"이(가) 제공되었습니다. 참조를 업데이트하려면 XRELOAD를 실행하십시오.
     .title = IFC 평면도
@@ -9697,6 +9714,39 @@ ribbon-customize =
     .export-failed = 내보내기 실패: { $error }
     .imported = 가져온 패널: { $count }
     .import-failed = 가져오기 실패, 패널은 변경되지 않았습니다: { $error }
+    .customize = 사용자화
+    .new = 새로 만들기
+    .preview = 미리 보기
+    .add-command = 명령 추가
+    .on-panel = 이 패널의 명령
+    .my-command = 내 명령
+    .built-in = 기본 제공
+    .edit = 편집
+    .delete = 삭제
+    .remove = 제거
+    .ribbon-panels = Ribbon panels
+    .preview-empty = No commands yet
+    .preview-help = How the panel looks on the My Tools tab.
+    .add-help = Type a command name or alias. Built-in commands and your own commands are suggested as you type; Enter adds the first one.
+    .saved = All changes saved
+    .keys-unsaved = Shortcut changes not saved yet
+    .keys-reset-ask = Every key goes back to the shipped set. Keys you added or changed are lost.
+    .cancel = Cancel
+    .delete-panel-title = Delete panel
+    .delete-panel-ask = The panel "{ $name }" leaves the My Tools tab. Your commands on it stay.
+    .delete-command-title = Delete command
+    .delete-command-ask = The command leaves every panel and toolbar that holds it.
+    .keys-hint = Keys that start a command.
+    .keys-search = Search keys or commands
+    .aliases = Command aliases
+    .aliases-hint = Short names you type at the command line. Changes are saved as you type.
+    .aliases-search = Search aliases or commands
+    .aliases-reset-ask = Every alias goes back to the shipped set. Aliases you added or changed are lost.
+    .aliases-unsaved = Alias changes not saved yet
+    .add-alias = Add alias
+    .key = Key
+    .command = Command
+    .does = Does
 
 user-commands =
     .hint = 직접 만든 명령입니다. 변경 사항은 바로 저장됩니다. 리본에 넣으려면 "패널"을 사용하세요.
@@ -9734,6 +9784,13 @@ user-commands =
     .picture-too-large = 그림이 { $pixels } × { $pixels }픽셀보다 큽니다.
     .picture-unreadable = 읽을 수 있는 SVG, PNG 또는 BMP 그림이 아닙니다.
     .picture-not-saved = 그림을 설정 폴더에 복사할 수 없습니다.
+    .search = 검색
+    .duplicate = 복제
+    .on-panels = 패널: { $panels }
+    .no-panel = 아직 패널에 없음
+    .name-help = What you type to start it. Letters, digits, _ and - only.
+    .label-help = Text under the picture on the ribbon. Empty = the name.
+    .tooltip-placeholder = Shown when you hover the button
 
 toolbar =
     .list = 도구 막대 (● 표시됨):
@@ -10985,6 +11042,13 @@ civil-cmd =
     .surf-dem-usgs = USGS DEM (*.dem)
     .surf-dem-tif = GEOTIFF (*.tif)
     .surf-dem-unreadable = Unable to read the DEM file: __ocs_fmt_0__
+    .importpoints-format = IMPORTPOINTS  Point file format [PNEZD/PENZD/PNEZ/PENZ/PNE/PEN/NEZ/ENZ] <PNEZD>:
+    .importpoints-unknown-format = Unknown point file format: __ocs_fmt_0__
+    .importpoints-filter = Point files (*.csv; *.txt)
+    .importpoints-title = Import Points
+    .importpoints-file-name = Enter point file name:
+    .importpoints-unreadable = Unable to read the point file: __ocs_fmt_0__
+    .importpoints-done = IMPORTPOINTS: __ocs_fmt_0__ point(s) created, __ocs_fmt_1__ line(s) skipped.
     .surf-crop-first-polygon = Specify first polygon point:
     .surf-crop-next-polygon = Specify next polygon point or [Undo]:
     .surf-must-save = The drawing must be saved before this command can be used.
@@ -11091,7 +11155,7 @@ civil-cmd =
     .points-created = __ocs_fmt_0__ point(s) created.
     .no-cogo-points = No COGO points selected.
     .group-created = Point group __ocs_fmt_0__ created with __ocs_fmt_1__ point(s).
-    .polyline-arcs = Polylines with arcs cannot be made into alignments yet.
+    .polyline-starts-arc = An alignment cannot start with an arc; make the polyline start on a straight segment.
     .polyline-not-xy = The polyline is not in the XY plane.
     .select-line-or-polyline = Select a line or polyline.
     .polyline-no-length = The polyline has no length.
@@ -11845,6 +11909,71 @@ traverse =
     .no-traverse-file-exists-and-cannot-load-traverse = No traverse file exists and cannot load traverse adjustment tool
     .invoke-balance-tool-failed = Invoke balance tool failed
     .current-traverse-has-less-than-3-sides = Current traverse has less than 3 sides. No adjustment is needed.
+    .pick-a-direction = Pick a direction:
+    .load-the-traverse-file = Load the traverse file.
+    .arcs = Arcs
+    .follow-row = Follow row
+    .unsaved = unsaved
+    .input-and-labels = INPUT AND LABELS
+    .erase-traverse-graphics-head = ERASE TRAVERSE GRAPHICS
+    .direction-format = Direction format
+    .direction-format-note = 45.3 → 45°30'00"
+    .label-scale = Label scale
+    .label-scale-note = Automatically adjust to line length
+    .name-conflict = Name conflict
+    .name-conflict-note = When the number or name is already used
+    .create-a-new-point = Create a new point
+    .hidden-methods-note = Hidden methods are not shown in the table
+    .default-badge = ★ Default
+    .make-default = Make default
+    .angular-balance-color = Angular balance color
+    .across-chord-note = The chord is adjusted, the arc kept
+    .at-pi-note = The tangents meet at the PI
+    .angle-cells-note = Number typed in angle cells
+    .side-label-size = Side label size
+    .scale-to-line-length = Scale to line length
+    .point-conflict = Point conflict
+    .point-conflict-note = When the number or name already exists
+    .create-a-new-cogo-point = Create a new COGO point
+    .overwrite-existing = Overwrite the existing one
+    .erase-graphics = Erase graphics
+    .erase-graphics-note = Erase the temporary graphics when
+    .new-traverse = New traverse
+    .another-traverse-opened = Another traverse is opened
+    .loaded-from-entity = Loaded from an entity
+    .editor-closes = The editor closes
+    .report-title = Traverse Adjustment Report
+    .report-angular-on = Angular balance on (backsight __ocs_fmt_0__, closure direction __ocs_fmt_1__)
+    .report-angular-off = Angular balance off
+    .report-client = Client: __ocs_fmt_0__
+    .report-prepared-by = Prepared by: __ocs_fmt_0__
+    .report-applied-method = Applied method
+    .report-input = input __ocs_fmt_0__
+    .report-adjusted-traverse = Adjusted traverse
+    .report-method-comparison = Method comparison
+    .report-error = Error
+    .report-sides-input-and = Sides — Input and __ocs_fmt_0__
+    .report-dx = ΔX
+    .report-dy = ΔY
+    .report-appendix-note = Appendix A — Side statistics of the other methods (__ocs_fmt_0__) on the next page.
+    .report-appendix = Appendix A — Other methods
+    .traverse-head = TRAVERSE
+    .closure = Closure
+    .choose-the-method-to-apply = Choose the method to apply
+    .show-all-methods = Show all methods
+    .error-card = Error __ocs_fmt_0__
+    .angular-area-card = Angular __ocs_fmt_0__ · Area __ocs_fmt_1__
+    .angular-note = __ocs_fmt_0__ · angular __ocs_fmt_1__
+    .error-note = __ocs_fmt_0__ · error __ocs_fmt_1__
+    .sides-all-methods = SIDES — ALL METHODS
+    .sides-input-and-compass = SIDES — INPUT AND COMPASS
+    .sides-input-and-transit = SIDES — INPUT AND TRANSIT
+    .sides-input-and-crandall = SIDES — INPUT AND CRANDALL
+    .sides-input-and-grant-line = SIDES — INPUT AND GRANT LINE
+    .apply-compass = Apply Compass
+    .apply-transit = Apply Transit
+    .apply-crandall = Apply Crandall
+    .apply-grant-line = Apply Grant Line
     .traverse-editor-type-a-row-per-side-point-rows-s = Traverse Editor: type a row per side; Point rows start the traverse at a coordinate or a COGO point, Lines and arcs turn clockwise from the back sight, a bearing (N45E) gives the direction itself.
     .traverse-files = Traverse files
     .traverse2-files = Traverse2 files
@@ -11888,3 +12017,70 @@ traverse =
     .no-solution-found-arc-length-too-long = No solution found: arc length too long
     .no-solution-found-arc-length-too-short = No solution found: arc length too short
     .first-point-number = First point number
+
+cui-transfer =
+    .export-title = Export customizations
+    .import-title = Import customizations
+    .export-lead = Choose what goes into the file. Panels take the commands they use along.
+    .panels = Ribbon panels
+    .commands = My commands
+    .shortcuts = Keyboard shortcuts
+    .aliases = Command aliases
+    .shortcuts-hint = Only the keys you changed
+    .aliases-hint = Only your own aliases
+    .of = { $on } of { $all }
+    .used-by = used by { $panel }
+    .new = New
+    .same = Already have
+    .replaces = Replaces yours
+    .keeps = Keeps yours
+    .copy = Added as a copy
+    .pictures = Include command pictures
+    .pictures-hint = SVG/PNG files are stored inside the export.
+    .lisp-note = LISP files a command loads are not in the file: copy them yourself.
+    .conflict = When a name already exists
+    .conflict-hint = Applies to every item marked as changed.
+    .replace-mine = Replace mine
+    .keep-mine = Keep mine
+    .keep-both = Keep both (rename)
+    .other-file = Other file…
+    .cancel = Cancel
+    .export = Export…
+    .import = Import
+    .close = Close
+    .no-file-name = Picked file
+    .count-panels = { $count ->
+        [one] { $count } panel
+       *[other] { $count } panels
+    }
+    .count-commands = { $count ->
+        [one] { $count } command
+       *[other] { $count } commands
+    }
+    .count-shortcuts = { $count ->
+        [one] { $count } shortcut
+       *[other] { $count } shortcuts
+    }
+    .count-aliases = { $count ->
+        [one] { $count } alias
+       *[other] { $count } aliases
+    }
+    .count-pictures = { $count ->
+        [one] { $count } picture
+       *[other] { $count } pictures
+    }
+    .nothing = Nothing chosen
+    .nothing-to-import = Nothing to import
+    .adds = Adds { $count }
+    .replaces-count = replaces { $count }
+    .copies-count = copies { $count }
+    .keeps-count = keeps { $count } of yours
+    .panel-changed = { $count ->
+        [one] { $count } command
+       *[other] { $count } commands
+    }, yours has { $mine }
+    .panel-reordered = the same number of commands as yours, not the same ones
+    .yours-is = { $theirs }, yours is { $mine }
+    .command-other = another label, tooltip or picture than yours
+    .imported = Imported: { $summary }
+    .nothing-imported = Nothing was imported.

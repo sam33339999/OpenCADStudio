@@ -19,7 +19,8 @@ pub struct EllipseInstance {
     pub normal: [f32; 3],
     pub end_param: f32,
     pub color: [f32; 4],
-    /// `[half_width, pattern_length, draw_depth, padding]`
+    /// `[half_width, pattern_length, draw_depth, bg_rule]`; the rule is how
+    /// the view's background resolves `color` (`wire_gpu::bg_rule_of`).
     pub params: [f32; 4],
     pub pat0: [f32; 4],
     pub pat1: [f32; 4],
@@ -95,7 +96,8 @@ impl EllipseGpu {
             queue,
             label,
             instances,
-            wgpu::BufferUsages::VERTEX,
+            // COPY_SRC: a related viewport content copies it on the GPU.
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_SRC,
         );
         Self {
             instance_buffer,
@@ -112,16 +114,16 @@ pub fn create_pipelines(
     sample_count: u32,
     content_stencil: &wgpu::StencilState,
 ) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+    let shader = crate::scene::pipeline::shared_shader_module(device, wgpu::ShaderModuleDescriptor {
         label: Some("ellipse.wgsl"),
         source: wgpu::ShaderSource::Wgsl(draw_order_shader!("ellipse.wgsl").into()),
     });
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+    let layout = crate::scene::pipeline::shared_pipeline_layout(device, &wgpu::PipelineLayoutDescriptor {
         label: Some("ellipse.pipeline.layout"),
         bind_group_layouts: &[Some(frame_bgl)],
         immediate_size: 0,
     });
-    let ellipse_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let ellipse_pipeline = crate::scene::pipeline::shared_render_pipeline(device, &wgpu::RenderPipelineDescriptor {
         label: Some("ellipse.pipeline"),
         layout: Some(&layout),
         vertex: wgpu::VertexState {
@@ -159,7 +161,7 @@ pub fn create_pipelines(
         multiview_mask: None,
         cache: None,
     });
-    let ellipse_xray_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let ellipse_xray_pipeline = crate::scene::pipeline::shared_render_pipeline(device, &wgpu::RenderPipelineDescriptor {
         label: Some("ellipse_xray.pipeline"),
         layout: Some(&layout),
         vertex: wgpu::VertexState {
@@ -198,6 +200,53 @@ pub fn create_pipelines(
         cache: None,
     });
     (ellipse_pipeline, ellipse_xray_pipeline)
+}
+
+/// Sample-count-one, depth-free ellipse pipeline for the direct preview overlay
+/// drawn after the cached scene blit (a MOVE / COPY drag then never re-renders
+/// the whole drawing just because the preview holds ellipses).
+pub fn create_overlay_pipeline(
+    device: &wgpu::Device,
+    frame_bgl: &wgpu::BindGroupLayout,
+    color_format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    let shader = crate::scene::pipeline::shared_shader_module(device, wgpu::ShaderModuleDescriptor {
+        label: Some("ellipse.overlay.wgsl"),
+        source: wgpu::ShaderSource::Wgsl(draw_order_shader!("ellipse.wgsl").into()),
+    });
+    let layout = crate::scene::pipeline::shared_pipeline_layout(device, &wgpu::PipelineLayoutDescriptor {
+        label: Some("ellipse.overlay.pipeline.layout"),
+        bind_group_layouts: &[Some(frame_bgl)],
+        immediate_size: 0,
+    });
+    crate::scene::pipeline::shared_render_pipeline(device, &wgpu::RenderPipelineDescriptor {
+        label: Some("ellipse_preview_overlay.pipeline"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            buffers: &[EllipseInstance::layout()],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: color_format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: super::over_meshes_options(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
 }
 
 /// Helper to extract an analytical ellipse instance from a single `TangentGeom`.
@@ -251,6 +300,7 @@ pub fn extract_ellipse_instance_from_geom(
         wire.pattern[7],
     ];
 
+    let (color, bg_rule) = super::wire_gpu::bg_rule_of(wire, wire.color);
     Some(EllipseInstance {
         center_high: ch,
         _pad0: 0.0,
@@ -264,8 +314,8 @@ pub fn extract_ellipse_instance_from_geom(
         start_param: start_param as f32,
         normal: [normal[0] as f32, normal[1] as f32, normal[2] as f32],
         end_param: end_param as f32,
-        color: wire.color,
-        params: [hw, wire.pattern_length, draw_depth, 0.0],
+        color,
+        params: [hw, wire.pattern_length, draw_depth, bg_rule],
         pat0,
         pat1,
     })

@@ -4,6 +4,10 @@ use iced::Rectangle;
 /// Face highlight strength when the visual style sets none: a soft sheen
 /// rather than a polished hotspot.
 pub const DEFAULT_HIGHLIGHT: f32 = 0.3;
+/// The face colour mode (`Uniforms::visual_style[0]`) that paints faces in
+/// the viewport background colour, as the Hidden and Sketchy styles do. Such
+/// a style draws no solid or gradient hatch fill.
+pub const BACKGROUND_FACE_COLOR_MODE: f32 = 2.0;
 
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
@@ -109,6 +113,16 @@ pub struct Uniforms {
     pub light_web_profile_b: [[f32; 4]; 4],
     /// xyz = web rotation, w = profile enabled.
     pub light_web_rotation: [[f32; 4]; 4],
+}
+
+/// The background colours are adapted against (see `WireModel::bg_adapt`),
+/// for `view_tone.z`: `1 + 0xRRGGBB` as an exact f32 integer, 0 for none.
+/// Wire constants carry their background rule (`WireConst::bg_rule`) and the
+/// shaders resolve it against this, so one GPU copy of a set draws right
+/// under any background.
+pub fn pack_adapt_bg(bg: [f32; 4]) -> f32 {
+    let byte = |channel: f32| (channel.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (1 + (byte(bg[0]) << 16 | byte(bg[1]) << 8 | byte(bg[2]))) as f32
 }
 
 impl Uniforms {

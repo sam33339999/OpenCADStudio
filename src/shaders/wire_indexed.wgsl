@@ -32,6 +32,44 @@ struct Uniforms {
 }
 @group(0) @binding(0) var<uniform> u: Uniforms;
 
+// The view's background as packed by `pack_adapt_bg` in view_tone.z
+// (1 + 0xRRGGBB, 0 for none), and a colour resolved against it by its
+// background rule: 1 swaps pure white and black by the background's
+// luminance, 2 paints the background, bits 8-15 fade toward it. One GPU copy of a wire set then draws
+// right under the Model and the sheet background alike.
+fn resolve_bg(color: vec4<f32>, rule_value: f32) -> vec4<f32> {
+    let rule = u32(rule_value);
+    if rule == 0u {
+        return color;
+    }
+    var rgb = color.rgb;
+    let packed = u32(u.view_tone.z);
+    if packed != 0u {
+        let p = packed - 1u;
+        let bg = vec3<f32>(f32((p >> 16u) & 255u), f32((p >> 8u) & 255u), f32(p & 255u)) / 255.0;
+        if (rule & 2u) != 0u {
+            return vec4<f32>(bg, 1.0);
+        }
+        if (rule & 1u) != 0u {
+            let luminance = dot(bg, vec3<f32>(0.299, 0.587, 0.114));
+            if all(rgb == vec3<f32>(1.0)) && luminance > 0.5 {
+                rgb = vec3<f32>(0.0);
+            } else if all(rgb == vec3<f32>(0.0)) && luminance <= 0.5 {
+                rgb = vec3<f32>(1.0);
+            }
+        }
+        // Bits 8-15: percent faded toward the background after adapting
+        // (locked layers, references), as `block_cache::fade` does.
+        let fade = f32(min((rule >> 8u) & 255u, 90u)) / 100.0;
+        rgb = mix(rgb, bg, fade);
+    }
+    // Bit 4: a shaded 3-D face, dimmed after adapting.
+    if (rule & 4u) != 0u {
+        rgb = rgb * 0.45;
+    }
+    return vec4<f32>(rgb, color.a);
+}
+
 // LINESMOOTHING off: a pixel is in the stroke or out of it, so a thin line
 // is one sharp pixel wide instead of shading its neighbours.
 fn line_coverage(c: f32) -> f32 {
@@ -60,7 +98,7 @@ struct WireConst {
     half_width:     f32,
     pattern_length: f32,
     draw_depth:     f32,
-    _reserved:      f32,
+    bg_rule:        f32,
     align_total:    f32,
     world_half_width: f32,
     is_tapered:     f32,
@@ -120,7 +158,7 @@ struct VertexOut {
 // The selection pass widens highlighted lines by `highlight_widen` pixels;
 // every other pass uploads zero.
 fn resolve_hw(taper_ratio: f32, world_hw: f32, px_hw: f32) -> f32 {
-    return resolve_hw_base(taper_ratio, world_hw, px_hw) + u.highlight_widen * 0.5;
+    return resolve_hw_base(taper_ratio, world_hw, px_hw) + highlight_widen_px() * 0.5;
 }
 
 fn resolve_hw_base(taper_ratio: f32, world_hw: f32, px_hw: f32) -> f32 {
@@ -206,6 +244,26 @@ fn view_span(a: vec4<f32>, b: vec4<f32>) -> vec2<f32> {
         return vec2<f32>(0.0, 1.0);
     }
     return vec2<f32>(lo, hi);
+}
+
+// Pixels the selection pass draws a solid's highlighted edges in front of
+// where they lie (`wire_selection_pipeline`, `block_wire_selection_pipeline`);
+// 0 in every other pass. The highlight then wins over the same edge as the
+// visual style draws it, and over its own faces where the outline is thinned
+// and its chords cut inside a curve by up to half a pixel.
+override selection_pull: f32 = 0.0;
+
+// `clip` moved `selection_pull` pixels toward the eye. Orthographic views
+// only: a perspective view outlines solids in full and keeps its depth.
+fn pulled_to_front(clip: vec4<f32>) -> vec4<f32> {
+    let perspective = vec3<f32>(u.view_rot[0].w, u.view_rot[1].w, u.view_rot[2].w);
+    if selection_pull <= 0.0 || any(perspective != vec3<f32>(0.0)) {
+        return clip;
+    }
+    // Clip depth per unit along the view, over the size of a pixel.
+    let depth = length(vec3<f32>(u.view_rot[0].z, u.view_rot[1].z, u.view_rot[2].z));
+    let pull = selection_pull * u.world_per_pixel * depth;
+    return vec4<f32>(clip.xy, clip.z - pull * clip.w, clip.w);
 }
 
 @vertex fn vs_main(@builtin(vertex_index) vid: u32, in: InstanceIn) -> VertexOut {
@@ -342,9 +400,9 @@ fn view_span(a: vec4<f32>, b: vec4<f32>) -> vec2<f32> {
     }
 
     var out: VertexOut;
-    out.clip_pos       = final_clip;
-    out.raw_depth = raw_depth;
-    out.color          = c.color;
+    out.clip_pos       = pulled_to_front(final_clip);
+    out.raw_depth = pulled_to_front(vec4<f32>(0.0, 0.0, raw_depth)).zw;
+    out.color          = resolve_bg(c.color, c.bg_rule);
     out.distance       = out_dist;
     out.cap            = out_cap;
     out.cap_ends       = out_cap_ends;
@@ -369,7 +427,35 @@ fn view_span(a: vec4<f32>, b: vec4<f32>) -> vec2<f32> {
     return out;
 }
 
+
+// The selection pass draws the halo mask: `highlight_widen` comes negative
+// there, -(widen + 1), and the mask draws dashed lines solid so the halo
+// runs on under their gaps. Every other pass uploads zero.
+fn halo_mask() -> bool {
+    return u.highlight_widen < 0.0;
+}
+
+fn highlight_widen_px() -> f32 {
+    return select(u.highlight_widen, -u.highlight_widen - 1.0, halo_mask());
+}
+
+// The halo mask's colour factor for the last fragment `in_dash` saw: a gap
+// of a dashed line comes at half its highlight colour, so the halo pass tells
+// it from a dash and paints over it (the base frame shows the background
+// there) in the same colour.
+var<private> halo_gap: f32 = 1.0;
+const HALO_GAP_ALPHA: f32 = 0.5;
+
 fn in_dash(dist: f32, pat_len: f32, p0: vec4<f32>, p1: vec4<f32>, align_end: f32, align_total: f32, dot: vec2<f32>) -> bool {
+    let inside = in_dash_pattern(dist, pat_len, p0, p1, align_end, align_total, dot);
+    if halo_mask() {
+        halo_gap = select(HALO_GAP_ALPHA, 1.0, inside);
+        return true;
+    }
+    return inside;
+}
+
+fn in_dash_pattern(dist: f32, pat_len: f32, p0: vec4<f32>, p1: vec4<f32>, align_end: f32, align_total: f32, dot: vec2<f32>) -> bool {
     let elems = array<f32, 8>(p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w);
     var count = 0u;
     for (var i = 0u; i < 8u; i++) {
@@ -463,7 +549,7 @@ fn cap_pixel(cap: vec2<f32>) -> f32 {
         }
     }
     let alpha = select(1.0, in.color.a, u.transparency_enable > 0.5) * cov;
-    return vec4<f32>(in.color.rgb, alpha);
+    return vec4<f32>(in.color.rgb * halo_gap, alpha);
 }
 
 // Black variant: used for 3D mesh outline edges in filled render modes so the

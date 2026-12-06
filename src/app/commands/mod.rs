@@ -83,6 +83,7 @@ pub(crate) use log_file::{
 };
 mod anno_scale_prompt;
 mod surface_list;
+mod import_points;
 pub(super) mod point_tools;
 pub(super) mod surfaces;
 mod dem_files;
@@ -120,6 +121,7 @@ mod text_edit;
 mod text_layer;
 mod traverse;
 pub(crate) mod ucsfollow;
+mod cui_transfer;
 mod user_command_edit;
 mod user_commands;
 pub(in crate::app) use user_commands::UserRun;
@@ -1038,6 +1040,7 @@ pub fn is_transparent(cmd: &str) -> bool {
                 | "POLAR"
                 | "OSNAP"
                 | "DSETTINGS"
+                | "DRAFTINGSETTINGS"
                 | "BAUTHORPALETTE"
                 | "BAUTHORPALETTECLOSE"
                 | "BPARAMETERS"
@@ -1157,6 +1160,7 @@ inventory::submit!(crate::command::CommandRegistration {
         "CLEANSCREEN",
         "CUI",
         "DSETTINGS",
+        "DRAFTINGSETTINGS",
         "PARAMETERS",
         "PARAMETERSCLOSE",
         "TOOLPALETTES",

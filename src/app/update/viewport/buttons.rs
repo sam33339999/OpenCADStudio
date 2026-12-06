@@ -296,10 +296,18 @@ impl OpenCADStudio {
             };
             if let Some((index, grip_id, _, world)) = grip_hit {
                 if let Some(&handle) = self.tabs[i].selected_grip_handles.get(index) {
+                    // Resolve the clicked grip to the entity's stable point id
+                    // before mutating the command, so the exclusion is keyed by
+                    // index rather than by a float world position.
+                    let point = self.tabs[i]
+                        .scene.session.document.get_entity(handle)
+                        .and_then(|entity| {
+                            crate::entities::transform::stretch_point_id_at(entity, world)
+                        });
                     let removed = self.tabs[i]
                         .active_cmd
                         .as_mut()
-                        .is_some_and(|command| command.stretch_edit_mut().is_some_and(|c| c.remove_stretch_point(handle, world)));
+                        .is_some_and(|command| command.stretch_edit_mut().is_some_and(|c| c.remove_stretch_point(handle, point)));
                     if removed {
                         self.tabs[i].selected_grips.remove(index);
                         self.tabs[i].selected_grip_handles.remove(index);
@@ -720,6 +728,30 @@ impl OpenCADStudio {
             }
         }
 
+        // Ctrl+click on any other solid, surface or region picks the face or
+        // edge under the cursor; only that part is selected and glows.
+        if self.keys.ctrl_down
+            && self.tabs[i].active_cmd.is_none()
+            && self.tabs[i].scene.session.current_layout == "Model"
+        {
+            let (view_rot, eye) = {
+                let cam = self.tabs[i].scene.view_state.camera.borrow();
+                (cam.view_proj_rte(bounds), cam.eye())
+            };
+            let hit = self.tabs[i].scene.solid_click_hit_point(p, view_rot, eye, bounds);
+            if let Some((handle, point)) = hit.filter(|(handle, _)| !self.tabs[i].scene.is_layer_locked(*handle)) {
+                if self.tabs[i].scene.toggle_sub_part(handle, point) {
+                    self.tabs[i]
+                        .scene
+                        .selection
+                        .borrow_mut()
+                        .clear_left_selection_gesture();
+                    self.refresh_properties();
+                    return Task::none();
+                }
+            }
+        }
+
         // A command step that takes a point or a pick commits on the press,
         // so the cursor moving before the button comes up cannot move it.
         // Selection steps and drag-fence picks still wait for the release.
@@ -1105,6 +1137,8 @@ impl OpenCADStudio {
             let snapped;
             let tangent_obj_at_click;
             let deferred_at_click;
+            let nearest_at_click = self.snapper.is_on(crate::snap::SnapType::Nearest);
+            let unsnapped_click_pt;
 
             let world_pt = {
                 // Cursor → model point (viewport camera inside a viewport,
@@ -1403,6 +1437,44 @@ impl OpenCADStudio {
                         pt = r;
                     }
                 }
+                // Unsnapped equivalent of this click (used if a curved Tangent
+                // snap has no valid contact on visible linework and Nearest is off).
+                unsnapped_click_pt = {
+                    let mut u = raw;
+                    let clamp_u = self.tabs[i].active_ucs.is_none() && !uses_command_cursor_plane;
+                    if clamp_u {
+                        u.z = 0.0;
+                    }
+                    if let (Some(dir), Some(base)) = (axis_lock, self.point_input.last_point) {
+                        u = axis_lock_apply(u, base, dir);
+                        if clamp_u {
+                            u.z = 0.0;
+                        }
+                    } else if let Some(h) = otrack {
+                        u = h.aligned;
+                        if clamp_u {
+                            u.z = 0.0;
+                        }
+                    } else if !free_point && !needs_entity_click && !uses_command_cursor_plane {
+                        if let Some((point, _)) = self
+                            .point_input
+                            .last_point
+                            .and_then(|base| self.drafting_point(i, p, u, base, view_rot, eye, bounds))
+                        {
+                            u = point;
+                        }
+                    }
+                    if !needs_entity_click
+                        && self.tabs[i].active_cmd.is_some()
+                        && self.tabs[i].dyn_fields.iter().any(|f| f.buffer.is_some())
+                    {
+                        self.tabs[i].last_cursor_world = u;
+                        if let Some(r) = self.dyn_resolve_point() {
+                            u = r;
+                        }
+                    }
+                    u
+                };
                 if entity_click_takes_points {
                     snap_hit.map_or(raw, |hit| hit.world)
                 } else {
@@ -1898,11 +1970,7 @@ impl OpenCADStudio {
                 // anchor since it replaced the picked coordinate.
                 self.refresh_command_point_pick_context(i);
                 let handled = self.tabs[i].active_cmd.as_mut().and_then(|c| {
-                    c.on_point_with_deferred(
-                        world_pt,
-                        tangent_obj_at_click,
-                        deferred_at_click,
-                    )
+                    c.on_point_with_deferred(world_pt, tangent_obj_at_click, deferred_at_click)
                 });
                 if handled.is_some() {
                     if let Some(a) = self.tabs[i]
@@ -1914,11 +1982,23 @@ impl OpenCADStudio {
                     }
                     handled
                 } else {
-                    self.prepare_hatch_boundaries(i, &crate::command::StepInput::Point(world_pt));
+                    let rejected_curved_tangent = tangent_obj_at_click.is_some()
+                        && !nearest_at_click
+                        && self.tabs[i]
+                            .active_cmd
+                            .as_ref()
+                            .is_some_and(|c| c.tangent_input().is_some_and(|t| t.tangent_to_lines()));
+                    let fallback_pt = if rejected_curved_tangent {
+                        self.point_input.last_point = Some(unsnapped_click_pt);
+                        unsnapped_click_pt
+                    } else {
+                        world_pt
+                    };
+                    self.prepare_hatch_boundaries(i, &crate::command::StepInput::Point(fallback_pt));
                     self.tabs[i]
                         .active_cmd
                         .as_mut()
-                        .map(|c| c.on_point(world_pt))
+                        .map(|c| c.on_point(fallback_pt))
                 }
             };
 
@@ -2018,26 +2098,21 @@ impl OpenCADStudio {
                     if !poly_fence {
                         points.push(points[0]);
                     }
+                    // Retain the full world point: a tilted UCS needs its Z
+                    // to build the same plane area the user drew.
                     let fence = points
                         .into_iter()
                         .map(|point| {
                             let local = Point::new(point.x - tile_off.x, point.y - tile_off.y);
-                            let world = self.cursor_model_point(i, &edit_cam, local, bounds);
-                            [world.x, world.y]
+                            self.cursor_model_point(i, &edit_cam, local, bounds)
                         })
                         .collect::<Vec<_>>();
                     let (min, max) = fence.iter().fold(
                         (
-                            [f64::INFINITY, f64::INFINITY],
-                            [f64::NEG_INFINITY, f64::NEG_INFINITY],
+                            glam::DVec3::splat(f64::INFINITY),
+                            glam::DVec3::splat(f64::NEG_INFINITY),
                         ),
-                        |(mut min, mut max), point| {
-                            min[0] = min[0].min(point[0]);
-                            min[1] = min[1].min(point[1]);
-                            max[0] = max[0].max(point[0]);
-                            max[1] = max[1].max(point[1]);
-                            (min, max)
-                        },
+                        |(min, max), point| (min.min(*point), max.max(*point)),
                     );
                     Some((fence, (!poly_fence).then_some((min, max))))
                 } else if let Some(anchor) = box_anchor {
@@ -2050,23 +2125,14 @@ impl OpenCADStudio {
                     ];
                     let fence = points
                         .into_iter()
-                        .map(|point| {
-                            let world = self.cursor_model_point(i, &edit_cam, point, bounds);
-                            [world.x, world.y]
-                        })
+                        .map(|point| self.cursor_model_point(i, &edit_cam, point, bounds))
                         .collect::<Vec<_>>();
                     let (min, max) = fence.iter().fold(
                         (
-                            [f64::INFINITY, f64::INFINITY],
-                            [f64::NEG_INFINITY, f64::NEG_INFINITY],
+                            glam::DVec3::splat(f64::INFINITY),
+                            glam::DVec3::splat(f64::NEG_INFINITY),
                         ),
-                        |(mut min, mut max), point| {
-                            min[0] = min[0].min(point[0]);
-                            min[1] = min[1].min(point[1]);
-                            max[0] = max[0].max(point[0]);
-                            max[1] = max[1].max(point[1]);
-                            (min, max)
-                        },
+                        |(min, max), point| (min.min(*point), max.max(*point)),
                     );
                     Some((fence, Some((min, max))))
                 } else {
@@ -2075,25 +2141,33 @@ impl OpenCADStudio {
 
                 if let Some((fence, window)) = drag_geometry {
                     if self.tabs[i].active_cmd.is_none() {
-                        self.tabs[i].last_crossing_window = window.filter(|_| {
-                            if poly_drag {
-                                poly_crossing
-                            } else {
-                                box_crossing
-                            }
-                        });
+                        self.tabs[i].last_crossing_window = window
+                            .filter(|_| {
+                                if poly_drag {
+                                    poly_crossing
+                                } else {
+                                    box_crossing
+                                }
+                            })
+                            .map(|(a, b)| ([a.x, a.y], [b.x, b.y]));
                     }
+                    let plane = if self.tabs[i].editing_model_space() {
+                        self.tabs[i].ucs_xform().working_plane()
+                    } else {
+                        crate::command::WorkingPlane::default()
+                    };
+                    let crossing = if poly_drag {
+                        poly_crossing
+                    } else {
+                        box_crossing
+                    };
                     let result = self.tabs[i].active_cmd.as_mut().and_then(|command| {
-                        if let Some(c) = command.modifier_keys_mut() { c.set_shift(self.keys.shift_down) }
-                        command.drag_selection_mut().and_then(|c| c.on_drag_selection(
-                            &fence,
-                            window,
-                            if poly_drag {
-                                poly_crossing
-                            } else {
-                                box_crossing
-                            },
-                        ))
+                        if let Some(c) = command.modifier_keys_mut() {
+                            c.set_shift(self.keys.shift_down);
+                        }
+                        command.drag_selection_mut().and_then(|c| {
+                            c.on_drag_selection_3d(&fence, window, crossing, plane)
+                        })
                     });
                     if let Some(result) = result {
                         let mut selection = self.tabs[i].scene.selection.borrow_mut();
@@ -2470,31 +2544,32 @@ was_selected={}",
                     ];
                     let command_fence = box_points
                         .into_iter()
-                        .map(|point| {
-                            let world = self.cursor_model_point(i, &edit_cam, point, bounds);
-                            [world.x, world.y]
-                        })
-                        .collect::<Vec<_>>();
+                        .map(|point| self.cursor_model_point(i, &edit_cam, point, bounds))
+                        .collect::<Vec<glam::DVec3>>();
                     let (command_min, command_max) = command_fence.iter().fold(
                         (
-                            [f64::INFINITY, f64::INFINITY],
-                            [f64::NEG_INFINITY, f64::NEG_INFINITY],
+                            glam::DVec3::splat(f64::INFINITY),
+                            glam::DVec3::splat(f64::NEG_INFINITY),
                         ),
-                        |(mut min, mut max), point| {
-                            min[0] = min[0].min(point[0]);
-                            min[1] = min[1].min(point[1]);
-                            max[0] = max[0].max(point[0]);
-                            max[1] = max[1].max(point[1]);
-                            (min, max)
-                        },
+                        |(min, max), point| (min.min(*point), max.max(*point)),
                     );
+                    let plane = if self.tabs[i].editing_model_space() {
+                        self.tabs[i].ucs_xform().working_plane()
+                    } else {
+                        crate::command::WorkingPlane::default()
+                    };
                     let command_result = self.tabs[i].active_cmd.as_mut().and_then(|command| {
-                        if let Some(c) = command.modifier_keys_mut() { c.set_shift(self.keys.shift_down) }
-                        command.drag_selection_mut().and_then(|c| c.on_drag_selection(
-                            &command_fence,
-                            Some((command_min, command_max)),
-                            box_crossing,
-                        ))
+                        if let Some(c) = command.modifier_keys_mut() {
+                            c.set_shift(self.keys.shift_down);
+                        }
+                        command.drag_selection_mut().and_then(|c| {
+                            c.on_drag_selection_3d(
+                                &command_fence,
+                                Some((command_min, command_max)),
+                                box_crossing,
+                                plane,
+                            )
+                        })
                     });
                     if let Some(result) = command_result {
                         let mut selection = self.tabs[i].scene.selection.borrow_mut();
@@ -2517,7 +2592,10 @@ was_selected={}",
                         && !self.selection_ui.select_remove_mode
                     {
                         self.tabs[i].last_crossing_window = if crossing {
-                            Some((command_min, command_max))
+                            Some((
+                                [command_min.x, command_min.y],
+                                [command_max.x, command_max.y],
+                            ))
                         } else {
                             None
                         };
@@ -2710,7 +2788,9 @@ properties={:.1}ms picked={}",
                 };
 
                 let all_wires = self.tabs[i].scene.hit_test_wires();
-                let click_world = self.cursor_model_point(i, &edit_cam, p, bounds);
+                // The viewport frames are paper geometry: pick them at the canvas
+                // point through the paper camera, not in the active viewport's pane.
+                let click_world = self.cursor_model_point(i, &None, p_full, bounds);
                 let click_candidates = self.tabs[i].scene.interaction_pick_candidates_near(
                     all_wires,
                     click_world,
@@ -2721,7 +2801,7 @@ properties={:.1}ms picked={}",
                 );
 
                 let raw_wire_hit = scene::pick::hit_test::click_hit(
-                    p,
+                    p_full,
                     &click_candidates,
                     view_rot,
                     eye,
@@ -2762,7 +2842,7 @@ properties={:.1}ms picked={}",
                 //    third's border runs nearby) and enter the wrong one.
                 let screen_hit = self.tabs[i]
                     .scene
-                    .viewport_at_screen_point(p.x, p.y, (vw, vh));
+                    .viewport_at_screen_point(p_full.x, p_full.y, (vw, vh));
                 let wire_in_visible = wire_hit.filter(|&h| {
                     self.tabs[i]
                         .scene
@@ -2772,7 +2852,7 @@ properties={:.1}ms picked={}",
                             let y0 = r.y.max(0.0);
                             let x1 = (r.x + r.width).min(vw);
                             let y1 = (r.y + r.height).min(vh);
-                            p.x >= x0 && p.x <= x1 && p.y >= y0 && p.y <= y1
+                            p_full.x >= x0 && p_full.x <= x1 && p_full.y >= y0 && p_full.y <= y1
                         })
                 });
                 let hit_vp = wire_in_visible.or(screen_hit);
@@ -2788,5 +2868,4 @@ properties={:.1}ms picked={}",
 
         Task::none()
     }
-
 }

@@ -1048,17 +1048,39 @@ impl OpenCADStudio {
         } else {
             0.0
         };
-        (
-            self.win_size.0,
-            self.tabs[self.active_tab]
-                .scene
-                .selection
-                .borrow()
-                .view
-                .vp_size
-                .1
-                + tabs,
-        )
+        let tab = &self.tabs[self.active_tab];
+        let bottom = tab.dock_inset.map_or(0.0, |d| d.2);
+        (self.win_size.0, tab.scene.selection.borrow().view.vp_size.1 + tabs + bottom)
+    }
+
+    /// Room a pallet docked along the bottom of the workspace takes from
+    /// the drawing: the Traverse Editor across the whole width at the
+    /// bottom (where it opens) ends the drawing above it, as a docked
+    /// editor does.
+    pub(crate) fn dock_bottom_inset(&self) -> f32 {
+        let id = crate::ui::dock::PanelId::TraverseEditor;
+        if !self.palettes.traverse.open || !self.dock_panel_visible(id) {
+            return 0.0;
+        }
+        let Some(f) = self.dock_ui.dock.float_rect(id) else { return 0.0 };
+        let (ww, wh) = self.dock_workspace_size();
+        if f.x <= 1.0 && f.w >= ww - 2.0 && f.y + f.h >= wh - 2.0 && f.h < wh * 0.7 {
+            f.h + self.command_line_band()
+        } else {
+            0.0
+        }
+    }
+
+    /// Room the command bar takes between the drawing and a pallet docked
+    /// along the bottom; its one prompt line floats over the drawing's
+    /// bottom edge. Measured: with the editor docked the reference's
+    /// drawing area is as tall as this leaves (same ZOOM W, same scale).
+    pub(crate) fn command_line_band(&self) -> f32 {
+        if self.prefs.command_line_hidden {
+            0.0
+        } else {
+            crate::ui::command_line::BAR_H + 2.0
+        }
     }
 
     /// Whether the drawing-tab bar sits over the drawing, between the
@@ -1236,6 +1258,7 @@ impl OpenCADStudio {
     /// that wraps as the window narrows) only lasts that one frame.
     pub(crate) fn dock_keep_view(&mut self) {
         let (left, right) = self.dock_edge_insets();
+        let bottom = self.dock_bottom_inset();
         let win = self.win_size;
         let Some(tab) = self.tabs.get_mut(self.active_tab) else {
             return;
@@ -1243,12 +1266,12 @@ impl OpenCADStudio {
         if tab.is_start {
             return;
         }
-        let Some((was_left, was_right, was_win)) = tab.dock_inset.replace((left, right, win))
+        let Some((was_left, was_right, was_bottom, was_win)) = tab.dock_inset.replace((left, right, bottom, win))
         else {
             return;
         };
         let resized = was_win != win;
-        if !resized && was_left == left && was_right == right {
+        if !resized && was_left == left && was_right == right && was_bottom == bottom {
             return;
         }
         let (vw, vh) = tab.scene.selection.borrow().view.vp_size;
@@ -1256,7 +1279,7 @@ impl OpenCADStudio {
             return;
         }
         let w = vw + (win.0 - was_win.0) - ((left - was_left) + (right - was_right));
-        let h = vh + (win.1 - was_win.1);
+        let h = vh + (win.1 - was_win.1) - (bottom - was_bottom);
         if w >= 1.0 && h >= 1.0 {
             tab.scene.selection.borrow_mut().view.vp_size = (w, h);
             tab.scene.sync_tiles_from_panes(w, h);
@@ -1272,7 +1295,8 @@ impl OpenCADStudio {
         }
         // How far right the viewport's centre moved.
         let shift = ((left - was_left) - (right - was_right)) * 0.5;
-        tab.scene.view_state.camera.borrow_mut().pan_screen(-shift, 0.0, vh);
+        let rise = (bottom - was_bottom) * 0.5;
+        tab.scene.view_state.camera.borrow_mut().pan_screen(-shift, rise, vh);
         tab.scene.epochs.camera_generation += 1;
     }
 

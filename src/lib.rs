@@ -1,6 +1,10 @@
 #![allow(non_snake_case)]
 #![recursion_limit = "512"]
 
+// rfd has no Android backend; its stand-in answers to the same name.
+#[cfg(target_os = "android")]
+extern crate rfd_android as rfd;
+
 // Match the application allocator in opt-in release audit tests.
 #[cfg(all(test, feature = "performance-audit", not(target_arch = "wasm32")))]
 #[global_allocator]
@@ -44,11 +48,7 @@ pub use ocs_ui::input;
 pub use ocs_io::io;
 pub use ocs_commands::loader;
 #[cfg(not(target_arch = "wasm32"))]
-pub mod mcp;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod mcp_intent;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod mcp_ops;
+pub use ocs_mcp::{mcp, mcp_http, mcp_intent, mcp_ops};
 pub use ocs_model::media;
 pub use ocs_commands::modules;
 pub use ocs_commands::output;
@@ -71,6 +71,7 @@ pub mod rest;
 pub use ocs_render::scene;
 pub use ocs_base::schema_validation;
 pub use ocs_render::snap;
+pub use ocs_render::tiling;
 pub use ocs_base::sys;
 pub use ocs_base::sysinfo;
 pub use ocs_base::text_match;

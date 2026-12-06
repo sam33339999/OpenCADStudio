@@ -3543,6 +3543,29 @@ fn xdata_record_round_trips_and_registers_appid() {
 }
 
 #[test]
+fn rewriting_a_record_keeps_its_place() {
+    let mut app = OpenCADStudio::new_for_test();
+    let mut host = HostSession::new(&mut app, 0);
+    let h = host.add_entity(EntityType::Point(Point::new()));
+    for app_name in ["APP_A", "APP_B", "APP_A", "APP_C"] {
+        let mut rec = ExtendedDataRecord::new(app_name);
+        rec.add_value(XDataValue::String(app_name.to_lowercase()));
+        assert!(host.write_record(h, rec));
+    }
+    let order: Vec<String> = host
+        .document()
+        .get_entity(h)
+        .unwrap()
+        .common()
+        .extended_data
+        .records()
+        .iter()
+        .map(|r| r.application_name.clone())
+        .collect();
+    assert_eq!(order, ["APP_A", "APP_B", "APP_C"]);
+}
+
+#[test]
 fn plugin_state_round_trips_through_hostapi_trait() {
     use ocs_plugin_api::host::{self, HostApi};
     let mut app = OpenCADStudio::new_for_test();
@@ -5619,7 +5642,7 @@ fn plugin_makes_and_extends_a_named_group() {
     use ocs_plugin_api::host::TableOperation as Op;
     let mut app = OpenCADStudio::new_for_test();
     app.tabs[0].is_start = false;
-    let mut add_line = |app: &mut OpenCADStudio, x: f64| {
+    let add_line = |app: &mut OpenCADStudio, x: f64| {
         let mut line = Line::default();
         line.end.x = x;
         app.tabs[0].scene.add_entity(EntityType::Line(line))
@@ -5674,7 +5697,7 @@ fn plugin_removes_from_and_deletes_a_named_group() {
     use ocs_plugin_api::host::TableOperation as Op;
     let mut app = OpenCADStudio::new_for_test();
     app.tabs[0].is_start = false;
-    let mut add_line = |app: &mut OpenCADStudio, x: f64| {
+    let add_line = |app: &mut OpenCADStudio, x: f64| {
         let mut line = Line::default();
         line.end.x = x;
         app.tabs[0].scene.add_entity(EntityType::Line(line))

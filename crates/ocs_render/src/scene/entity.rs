@@ -519,7 +519,8 @@ impl Scene {
             if let Some(keep) = self.session.visibility.refedit_keep.as_mut() {
                 keep.insert(handle);
             }
-            self.invalidate_dependency_index();
+            self.note_dependency_changes(&[(handle, ChangeKind::Added)]);
+            self.invalidate_association_hints();
             if let Some(mut model) = hatch_seed {
                 model.entity = Some(handle);
                 self.models.hatches.insert(handle, model);
@@ -866,7 +867,8 @@ impl Scene {
             return false;
         };
         *slot = entity;
-        self.invalidate_dependency_index();
+        self.note_dependency_changes(&[(handle, ChangeKind::Modified)]);
+        self.invalidate_association_hints();
 
         // Drop stale derived caches for this handle, then reseed for the new
         // entity's type (which may differ from the old one).
@@ -1998,24 +2000,8 @@ impl Scene {
         (backdrop, m)
     }
 
-    pub(super) fn synced_hatch_models(
-        &self,
-        target_block: Handle,
-        frozen: Option<&rustc_hash::FxHashSet<Handle>>,
-        annotation_scale_handle: Option<Handle>,
-        all_visible: bool,
-        viewport: Option<Handle>,
-        tint_selected: bool,
-    ) -> Vec<HatchModel> {
-        self.synced_hatch_models_hosted(
-            target_block,
-            frozen,
-            annotation_scale_handle,
-            all_visible,
-            viewport,
-            tint_selected,
-        )
-        .0
+    pub(super) fn synced_hatch_models(&self, spec: &ViewSpec, tint_selected: bool) -> Vec<HatchModel> {
+        self.synced_hatch_models_hosted(spec, tint_selected).0
     }
 
     /// `synced_hatch_models` plus, for every model, the top-level reference
@@ -2023,13 +2009,18 @@ impl Scene {
     /// index.
     pub(super) fn synced_hatch_models_hosted(
         &self,
-        target_block: Handle,
-        frozen: Option<&rustc_hash::FxHashSet<Handle>>,
-        annotation_scale_handle: Option<Handle>,
-        all_visible: bool,
-        viewport: Option<Handle>,
+        spec: &ViewSpec,
         tint_selected: bool,
     ) -> (Vec<HatchModel>, Vec<Handle>) {
+        let ViewSpec {
+            block: target_block,
+            bg: hatch_bg,
+            anno_override: _,
+            annotation_scale: annotation_scale_handle,
+            all_visible,
+            frozen,
+            style_viewport: viewport,
+        } = *spec;
         // synced_hatch_models is cached on geometry_epoch and the GPU
         // upload is keyed on geometry_epoch only (see render.rs — hatch
         // buffers are "static"). Don't view-cull here; the per-frame
@@ -2040,11 +2031,7 @@ impl Scene {
         // Every content viewport supplies the block it renders. Do not depend
         // on camera/frustum culling to separate paper and model coordinates:
         // overlapping coordinates otherwise make foreign fills visible.
-        let hatch_bg = if self.session.current_layout != "Model" {
-            self.view_state.paper_bg_color
-        } else {
-            self.view_state.bg_color
-        };
+        let started = crate::perf::enabled().then(iced::time::Instant::now);
         let depth_map = self.draw_depth_map();
         let constraint_display = (self.constraint_shading_active()
             && self.block_edit.block_edit_block == Some(target_block))
@@ -2097,29 +2084,152 @@ impl Scene {
             })
             .unzip();
 
+        let direct_ms = crate::perf::elapsed_ms(started);
+        let direct = models.len();
         // Background for adapting block-child hatch colours at the leaf (#221).
         // Instanced/owned hatch leaves are produced by the shared scene graph.
-        for (host, model) in self.instanced_hatch_models_hosted_for_document(
-            &self.session.document,
-            target_block,
-            hatch_bg,
-            tint_selected,
-            frozen,
-            annotation_scale_handle,
-            all_visible,
-            viewport,
-            None,
-            false,
-            false,
-        ) {
-            hosts.push(host);
-            models.push(model);
+        for (host, model) in self
+            .instanced_fills_for_scale(spec, tint_selected)
+            .iter()
+        {
+            hosts.push(*host);
+            models.push(model.clone());
         }
 
         // Wide polyline bands remain on the wire path, including inside block
         // instances; the graph does not reclassify them as hatch fills.
-
+        if started.is_some() {
+            crate::perf_record!(
+                "[perf] hatch-models-detail direct={direct} {direct_ms:.1}ms instanced={} total={:.1}ms",
+                models.len() - direct,
+                crate::perf::elapsed_ms(started)
+            );
+        }
         (models, hosts)
+    }
+
+    /// Fills placed through references, as `synced_hatch_models` draws them.
+    /// The last walk under the same inputs at another scale is reused for
+    /// every reference the scale does not reach; only those are walked again.
+    #[allow(clippy::too_many_arguments)]
+    fn instanced_fills_for_scale(
+        &self,
+        spec: &ViewSpec,
+        tint_selected: bool,
+    ) -> std::sync::Arc<Vec<(Handle, HatchModel)>> {
+        let ViewSpec {
+            block: target_block,
+            bg: hatch_bg,
+            anno_override: _,
+            annotation_scale: annotation_scale_handle,
+            all_visible,
+            frozen,
+            style_viewport: viewport,
+        } = *spec;
+        use std::hash::{Hash, Hasher};
+        let mut hasher = rustc_hash::FxHasher::default();
+        (
+            target_block,
+            self.session.current_layout.as_str(),
+            hatch_bg.map(f32::to_bits),
+            tint_selected,
+            frozen.map(Self::frozen_layers_sig),
+            all_visible,
+            // A viewport changes its fills only through layer overrides.
+            viewport.filter(|_| self.viewport_style_key(viewport) != 0),
+            // Only a tinted walk depends on the selection.
+            tint_selected.then(|| self.selected_hatch_sig()),
+        )
+            .hash(&mut hasher);
+        let inputs = hasher.finish();
+        let walk = |targets: Option<&rustc_hash::FxHashSet<Handle>>| {
+            self.instanced_hatch_models_hosted_for_document(
+                &self.session.document,
+                target_block,
+                hatch_bg,
+                tint_selected,
+                frozen,
+                annotation_scale_handle,
+                all_visible,
+                viewport,
+                targets,
+                false,
+                false,
+            )
+        };
+        // Still the walk's answer while no fill and no reference changed, as
+        // the viewport fill cache judges it (a new viewport is such an edit).
+        let last = self.memos.instanced_fills.borrow().get(&inputs).and_then(|last| {
+            self.category_cache_valid(
+                    last.epoch,
+                    crate::scene::CACHE_CATEGORY_HATCH | crate::scene::CACHE_CATEGORY_INSERT_HATCH,
+                    |h| {
+                        self.models.hatches.contains_key(&h)
+                            || matches!(self.session.document.get_entity(h), Some(EntityType::Insert(_)))
+                    },
+                )
+            .then(|| (last.scale, std::sync::Arc::clone(&last.fills)))
+        });
+        let fills = match last {
+            Some((scale, fills)) if scale == annotation_scale_handle => return fills,
+            Some((_, fills)) => {
+                let started = crate::perf::enabled().then(iced::time::Instant::now);
+                let reached = self.scale_reaching_blocks();
+                let document = &self.session.document;
+                let mut affected: rustc_hash::FxHashSet<Handle> = rustc_hash::FxHashSet::default();
+                if let Some(record) = document.block_records.iter().find(|record| record.handle == target_block) {
+                    for &handle in &record.entity_handles {
+                        if let Some(entity @ EntityType::Insert(insert)) = document.get_entity(handle) {
+                            if reached.contains(&insert.block_name.to_ascii_uppercase())
+                                || crate::scene::annotative::is_annotative(document, entity)
+                            {
+                                affected.insert(handle);
+                            }
+                        }
+                    }
+                }
+                let mut derived: Vec<(Handle, HatchModel)> =
+                    fills.iter().filter(|(host, _)| !affected.contains(host)).cloned().collect();
+                if !affected.is_empty() {
+                    derived.extend(walk(Some(&affected)));
+                }
+                if let Some(started) = started {
+                    crate::perf_record!(
+                        "[perf] fills-derive {:.1}ms affected={} kept={} total={}",
+                        crate::perf::elapsed_ms(Some(started)),
+                        affected.len(),
+                        fills.len(),
+                        derived.len()
+                    );
+                }
+                derived
+            }
+            None => {
+                if crate::perf::enabled() {
+                    crate::perf_record!(
+                        "[perf] fills-walk full inputs={inputs:x} known={}",
+                        self.memos.instanced_fills.borrow().len()
+                    );
+                }
+                walk(None)
+            }
+        };
+        let fills = std::sync::Arc::new(fills);
+        let mut memo = self.memos.instanced_fills.borrow_mut();
+        // One per source drawn (the sheet's own fills and its viewports');
+        // a bound keeps abandoned ones from piling up.
+        if memo.len() >= 8 && !memo.contains_key(&inputs) {
+            memo.clear();
+        }
+        memo.insert(
+            inputs,
+            crate::scene::InstancedFills {
+                epoch: self.epochs.geometry_epoch,
+                scale: annotation_scale_handle,
+                fills: std::sync::Arc::clone(&fills),
+            },
+        );
+        fills
     }
 
     /// Fresh fills for just the given INSERTs (as `synced_hatch_models`
@@ -2131,11 +2241,7 @@ impl Scene {
         annotation_scale_handle: Option<Handle>,
         all_visible: bool,
     ) -> Vec<(Handle, HatchModel)> {
-        let hatch_bg = if self.session.current_layout != "Model" {
-            self.view_state.paper_bg_color
-        } else {
-            self.view_state.bg_color
-        };
+        let hatch_bg = self.current_bg();
         self.instanced_hatch_models_hosted_for_document(
             &self.session.document,
             target_block,
@@ -2224,6 +2330,31 @@ impl Scene {
     /// is intentionally hidden from the resident scene while its current
     /// document entity moves, so include that hidden target and reuse the full
     /// block-expansion path for nested inserts, inherited styles and XCLIP.
+    /// [`Self::preview_insert_hatch_models`] tinted as selected, taken from
+    /// the untinted walk of the whole space (memoized across selections)
+    /// instead of walking every selected reference again: SELECT ALL walked
+    /// every reference holding a fill (~100 ms).
+    pub(super) fn selected_insert_hatch_models(&self, handles: &[Handle]) -> Vec<HatchModel> {
+        if !self.previews.preview_hidden.is_empty() {
+            return self.preview_insert_hatch_models(handles);
+        }
+        let targets: rustc_hash::FxHashSet<Handle> = handles.iter().copied().collect();
+        if targets.is_empty() {
+            return Vec::new();
+        }
+        let frozen = self.interaction_frozen_set();
+        let fills = self.instanced_fills_for_scale(&self.interaction_view_spec(&frozen), false);
+        fills
+            .iter()
+            .filter(|(host, _)| targets.contains(host))
+            .map(|(_, model)| {
+                let mut model = model.clone();
+                model.color = [0.15, 0.55, 1.00, model.color[3]];
+                model
+            })
+            .collect()
+    }
+
     pub(super) fn preview_insert_hatch_models(&self, handles: &[Handle]) -> Vec<HatchModel> {
         let targets: rustc_hash::FxHashSet<Handle> = handles
             .iter()
@@ -2238,25 +2369,16 @@ impl Scene {
         if targets.is_empty() {
             return Vec::new();
         }
-        let hatch_bg = if self.session.current_layout != "Model" {
-            self.view_state.paper_bg_color
-        } else {
-            self.view_state.bg_color
-        };
-        let frozen: rustc_hash::FxHashSet<Handle> = self
-            .interaction_viewport_frozen_layers()
-            .into_iter()
-            .flatten()
-            .copied()
-            .collect();
+        let frozen = self.interaction_frozen_set();
+        let spec = self.interaction_view_spec(&frozen);
         self.instanced_hatch_models_filtered(
-            self.interaction_block_handle(),
-            hatch_bg,
+            spec.block,
+            spec.bg,
             true,
-            (!frozen.is_empty()).then_some(&frozen),
-            self.displayed_annotation_scale_handle(),
-            self.annotation_all_visible(),
-            self.session.active_viewport,
+            spec.frozen,
+            spec.annotation_scale,
+            spec.all_visible,
+            spec.style_viewport,
             Some(&targets),
             true,
             false,
@@ -2569,18 +2691,13 @@ impl Scene {
         all_visible: bool,
         viewport: Option<Handle>,
     ) -> Vec<HatchModel> {
-        let bg_color = if self.session.current_layout != "Model" {
-            self.view_state.paper_bg_color
-        } else {
-            self.view_state.bg_color
-        };
+        let bg_color = self.current_bg();
         self.wipeout_models_for_block_graph(
             target_block,
             frozen,
             annotation_scale_handle,
             all_visible,
             bg_color,
-            false,
             false,
             viewport,
         )
@@ -2593,7 +2710,6 @@ impl Scene {
         annotation_scale_handle: Option<Handle>,
         all_visible: bool,
         bg_color: [f32; 4],
-        tint_insert_selection: bool,
         plot_only: bool,
         viewport: Option<Handle>,
     ) -> Vec<HatchModel> {
@@ -2699,16 +2815,9 @@ impl Scene {
                     };
                     fill_plane.1 = local;
                 }
-                let selection_handle = if tint_insert_selection && context.is_instanced() {
-                    context.root_handle
-                } else {
-                    source.common.handle
-                };
-                let color = if self.session.selection_set.selected.contains(&selection_handle) {
-                    [0.15, 0.55, 1.00, 0.35]
-                } else {
-                    bg_color
-                };
+                // A selected mask keeps its look; the halo shows the
+                // selection (`selected_hatch_overlay_models`).
+                let color = bg_color;
                 let render_instance = if context.is_instanced() {
                     let matrix = &context.transform.matrix.m;
                     let linear = [
@@ -2744,7 +2853,13 @@ impl Scene {
                 let fill_plane_boundary = Some(Arc::new(fill_plane.1));
                 let fill_plane = Some(fill_plane.0);
                 models.push(HatchModel {
-                    entity: None,
+                    // The object a pick or selection names: the reference
+                    // drawing it, for a mask inside a block.
+                    entity: Some(if context.is_instanced() {
+                        context.root_handle
+                    } else {
+                        source.common.handle
+                    }),
                     effective_layer: Some(std::sync::Arc::from(
                         context.effective_layer(&source.common.layer),
                     )),

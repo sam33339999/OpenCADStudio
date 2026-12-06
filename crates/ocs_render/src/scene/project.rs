@@ -214,7 +214,7 @@ impl Scene {
             });
 
             for wire in model_wires.iter() {
-                let marker_view_height = wire.point_marker.map_or(view_height_eff, |marker| {
+                let marker_view_height = wire.point_marker.as_deref().map_or(view_height_eff, |marker| {
                     if !use_perspective {
                         return view_height_eff;
                     }
@@ -757,7 +757,6 @@ impl Scene {
                 Some(&frozen),
                 self.viewport_scale_handle(viewport.common.handle),
                 self.annotation_all_visible(),
-                false,
             ) {
                 if let Some(wipeout) =
                     project_plot_fill(wipeout, &project_3d, xmin, ymin, xmax, ymax)

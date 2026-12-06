@@ -19,6 +19,13 @@ use crate::ui::window::annotation_data::{
 use crate::ui::window::annotation_data::DataExtractionMsg;
 use crate::ui::window::annotation_data::DataLinkMsg;
 
+/// Where an attribute extraction keeps its settings file. DATAEXTRACTION
+/// persists a `.dxex` next to the drawing; ATTEXT's settings are session-only.
+enum ExtractionSettings {
+    NextToDrawing,
+    SessionOnly,
+}
+
 /// One extracted object: the name it is listed under and the value of every
 /// property it offers.
 #[derive(Clone)]
@@ -250,7 +257,7 @@ fn link_fallback_name(link: &DataLink) -> String {
 pub(crate) fn add_data_link(doc: &mut Document, name: &str, mut link: DataLink) -> Handle {
     stamp_data_link(&mut link);
     let handle = doc.allocate_handle();
-    let mut object = ClassObject::new(ClassObjectData::DataLink(link));
+    let mut object = ClassObject::new(ClassObjectData::DataLink(Box::new(link)));
     object.handle = handle;
     doc.objects.insert(handle, ObjectType::ClassObject(object));
     put_data_link_entry(doc, handle, name);
@@ -786,13 +793,13 @@ fn table_style_choices(doc: &Document) -> Vec<crate::modules::annotate::table_cm
                 Some(crate::modules::annotate::table_cmd::StyleChoice {
                     name: style.name.clone(),
                     handle: *handle,
-                    style: style_copy,
-                    template: style.template().and_then(|template| {
+                    style: *(style_copy),
+                    template: (style.template().and_then(|template| {
                         match doc.objects.get(&template) {
                             Some(ObjectType::TableTemplate(table)) => Some(table.clone()),
                             _ => None,
                         }
-                    }),
+                    })).map(|b| *b),
                 })
             }
             _ => None,
@@ -1303,7 +1310,7 @@ fn csv_escape(value: &str) -> String {
     }
 }
 
-fn rows_to_csv(rows: &[Vec<String>]) -> String {
+pub(in crate::app) fn rows_to_csv(rows: &[Vec<String>]) -> String {
     let mut csv = String::new();
     for row in rows {
         csv.push_str(
@@ -1912,10 +1919,24 @@ impl OpenCADStudio {
     }
 
     pub(super) fn open_data_extraction(&mut self) {
+        self.open_data_extraction_with(ExtractionSettings::NextToDrawing);
+    }
+
+    /// ATTEXT opens the extraction wizard on an unsaved drawing too: unlike
+    /// DATAEXTRACTION it does not need to persist a `.dxex` settings file next
+    /// to the drawing, so the unsaved-drawing notice is not shown.
+    pub(super) fn open_attext(&mut self) {
+        self.open_data_extraction_with(ExtractionSettings::SessionOnly);
+    }
+
+    fn open_data_extraction_with(&mut self, settings: ExtractionSettings) {
         let i = self.active_tab;
-        // The extraction keeps settings next to the drawing and lists the
-        // drawing among its sources, so it needs a saved drawing.
-        if self.tabs[i].current_path.is_none() {
+        // DATAEXTRACTION keeps its settings next to the drawing and lists the
+        // drawing among its sources, so it needs a saved drawing. ATTEXT's
+        // settings live for this session only and need no saved path.
+        if matches!(settings, ExtractionSettings::NextToDrawing)
+            && self.tabs[i].current_path.is_none()
+        {
             self.reset_annotation_modal(ModalKind::DataExtractionUnsaved);
             return;
         }

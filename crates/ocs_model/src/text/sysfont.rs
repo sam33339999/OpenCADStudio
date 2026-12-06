@@ -44,6 +44,35 @@ struct SysFonts {
 
 static FONTS: OnceLock<SysFonts> = OnceLock::new();
 
+/// Loads the installed fonts into `db`. fontdb finds none on Android, whose
+/// fonts sit in `/system/fonts` under their own family names.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_installed_fonts(db: &mut fontdb::Database) {
+    #[cfg(target_os = "android")]
+    {
+        db.load_fonts_dir("/system/fonts");
+        db.set_sans_serif_family("Roboto");
+        db.set_serif_family("Noto Serif");
+        db.set_monospace_family("Droid Sans Mono");
+    }
+    #[cfg(not(target_os = "android"))]
+    db.load_system_fonts();
+}
+
+/// A cosmic-text font system over the installed fonts.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn new_font_system() -> cosmic_text::FontSystem {
+    #[cfg(target_os = "android")]
+    {
+        let mut db = fontdb::Database::new();
+        load_installed_fonts(&mut db);
+        // ponytail: fixed fallback locale; read the device's when CJK fallback order matters.
+        cosmic_text::FontSystem::new_with_locale_and_db("en-US".into(), db)
+    }
+    #[cfg(not(target_os = "android"))]
+    cosmic_text::FontSystem::new()
+}
+
 fn fonts() -> &'static SysFonts {
     FONTS.get_or_init(|| {
         // No system fonts to scan on the web — the database is filled from the
@@ -51,7 +80,7 @@ fn fonts() -> &'static SysFonts {
         #[cfg(not(target_arch = "wasm32"))]
         let db = {
             let mut db = fontdb::Database::new();
-            db.load_system_fonts();
+            load_installed_fonts(&mut db);
             // TrueType files dropped into the Fonts folder resolve like
             // installed ones, as the folder's SHX fonts already do (#925).
             for dir in crate::text::font_repo::fonts_dir()
@@ -294,22 +323,29 @@ fn canonical_family_name_uncached(family: &str) -> Option<String> {
         .unwrap_or_else(|e| e.into_inner())
         .clone();
 
-    // 1. Try exact match first
+    // 1. Try exact match first. fontdb also matches a face's localized
+    //    names (`宋体` for SimSun), while `families` lists each face by its
+    //    first (English) name, so answer with that one (#4296).
     let query = fontdb::Query {
         families: &[fontdb::Family::Name(family)],
         ..Default::default()
     };
-    if fonts()
-        .db
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .query(&query)
-        .is_some()
-    {
-        if let Some(canonical) = families.iter().find(|&f| f.eq_ignore_ascii_case(family)) {
+    let first_name = {
+        let db = fonts().db.lock().unwrap_or_else(|e| e.into_inner());
+        db.query(&query).map(|id| {
+            db.face(id)
+                .and_then(|face| face.families.first())
+                .map_or_else(|| family.to_string(), |(name, _)| name.clone())
+        })
+    };
+    if let Some(first_name) = first_name {
+        if let Some(canonical) = families
+            .iter()
+            .find(|&f| f.eq_ignore_ascii_case(&first_name))
+        {
             return Some(canonical.clone());
         }
-        return Some(family.to_string());
+        return Some(first_name);
     }
 
     // 2. Try case-insensitive match on the families we have

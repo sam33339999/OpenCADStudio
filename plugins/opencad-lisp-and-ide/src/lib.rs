@@ -618,6 +618,58 @@ mod tests {
         }
     }
 
+    /// What a routine selects after a pick stays selected when it ends, and the routine
+    /// itself sees it as the selection.
+    #[test]
+    fn sssetfirst_after_a_pick_selects_when_the_routine_ends() {
+        let mut host = MockHost::new();
+        let plugin = OpenCadLispPlugin;
+        assert!(plugin.dispatch(
+            &mut host,
+            r#"(progn
+               (entmake '((0 . "LINE") (10 0.0 0.0 0.0) (11 1.0 0.0 0.0)))
+               (entmake '((0 . "LINE") (10 5.0 0.0 0.0) (11 6.0 0.0 0.0)))
+               (defun c:ssfpick (/ s i)
+                 (getpoint "\nPick: ")
+                 (setq s (ssget "_X" '((0 . "LINE"))))
+                 (sssetfirst nil s)
+                 (setq ssf_seen (list (sslength (cadr (ssgetfirst)))
+                                      (if (setq i (ssget "_I")) (sslength i))))
+                 (princ))
+               (defun c:ssfclear () (getpoint "\nPick: ") (sssetfirst nil nil) (princ)))"#,
+        ));
+        let mut lines: Vec<Handle> = host.doc.entities().map(|e| e.common().handle).collect();
+        lines.sort_by_key(|h| h.value());
+        assert_eq!(lines.len(), 2);
+
+        // The real host drops the selection of a command that ends, then runs its script.
+        let finish = |host: &mut MockHost, step: CommandStep| {
+            host.selection.clear();
+            if let CommandStep::Dispatch(script) = step {
+                for line in script.lines() {
+                    plugin.dispatch(host, line);
+                }
+            }
+        };
+        assert!(plugin.dispatch(&mut host, "SSFPICK"));
+        let mut cmd = host.interactive_cmd.take().expect("the routine asks for a point");
+        let step = cmd.on_point([0.5, 0.0, 0.0]);
+        finish(&mut host, step);
+        let mut selected = host.selection.clone();
+        selected.sort_by_key(|h| h.value());
+        assert_eq!(selected, lines);
+
+        host.outputs.clear();
+        assert!(plugin.dispatch(&mut host, "(princ ssf_seen)"));
+        assert!(host.outputs.iter().any(|o| o.contains("(2 2)")), "{:?}", host.outputs);
+
+        assert!(plugin.dispatch(&mut host, "SSFCLEAR"));
+        let mut cmd = host.interactive_cmd.take().expect("the routine asks for a point");
+        let step = cmd.on_point([0.5, 0.0, 0.0]);
+        finish(&mut host, step);
+        assert!(host.selection.is_empty());
+    }
+
     #[test]
     fn test_opencad_lisp_radical_stream_load_and_dispatch() {
         let mut host = MockHost::new();
@@ -663,6 +715,27 @@ mod tests {
         }
         assert!(host.commands.iter().any(|c| c.trim() == "SETVAR CELWEIGHT 25"), "{:?}", host.commands);
         assert!(host.commands.iter().any(|c| c.trim() == "SETVAR CETRANSPARENCY 30"), "{:?}", host.commands);
+    }
+
+    #[test]
+    fn dimension_style_variables_reach_the_host() {
+        // The next dimensions take DIM* variables from the host's SETVAR, which lays them
+        // over the current dimension style; the header alone is not enough.
+        let mut host = MockHost::new();
+        let plugin = OpenCadLispPlugin;
+        for (expr, want) in [
+            ("(setvar \"DIMTXT\" 7.0)", "7.0"),
+            ("(setvar \"DIMASZ\" 3.5)", "3.5"),
+            ("(setvar \"DIMDEC\" 1)", "1"),
+            ("(setvar \"DIMTAD\" 1)", "1"),
+        ] {
+            host.outputs.clear();
+            assert!(plugin.dispatch(&mut host, expr), "{expr}");
+            assert_eq!(host.outputs.last().map(|s| s.as_str()), Some(want), "{expr}");
+        }
+        for want in ["SETVAR DIMTXT", "SETVAR DIMASZ", "SETVAR DIMDEC 1", "SETVAR DIMTAD 1"] {
+            assert!(host.commands.iter().any(|c| c.trim().starts_with(want)), "{want}: {:?}", host.commands);
+        }
     }
 
     #[test]
@@ -1618,6 +1691,35 @@ mod tests {
             host.outputs.last().unwrap().trim(),
             "(\"K2_REN\" T nil (5.0 0.0 0.0) 25.4)"
         );
+    }
+
+    /// A routine keeps its own settings in a dictionary of DICTIONARYVAR records: make the
+    /// dictionary and the record, read the value, change it, read it again.
+    #[test]
+    fn dictionaryvar_records_keep_a_routines_settings() {
+        let mut host = MockHost::new();
+        host.outputs.clear();
+        assert!(rust_lisp::eval_lisp_expr(
+            r#"(progn
+               (defun dv_get (d v / e)
+                 (if (setq e (cdr (assoc -1 (dictsearch (namedobjdict) d))))
+                   (cdr (assoc 1 (dictsearch e v)))))
+               (defun dv_set (d v x / e r)
+                 (or (setq e (cdr (assoc -1 (dictsearch (namedobjdict) d))))
+                     (setq e (dictadd (namedobjdict) d
+                               (entmakex '((0 . "DICTIONARY") (100 . "AcDbDictionary"))))))
+                 (if (setq r (dictsearch e v))
+                   (entmod (subst (cons 1 x) (assoc 1 r) r))
+                   (dictadd e v
+                     (entmakex (list '(0 . "DICTIONARYVAR") '(100 . "DictionaryVariables")
+                                     '(280 . 0) (cons 1 x)))))
+                 x)
+               (list (dv_get "DV_TEST" "Linear")
+                     (dv_set "DV_TEST" "Linear" "1") (dv_get "DV_TEST" "Linear")
+                     (dv_set "DV_TEST" "Linear" "0") (dv_get "DV_TEST" "Linear")))"#,
+            &mut host
+        ));
+        assert_eq!(host.outputs.last().unwrap().trim(), r#"(nil "1" "1" "0" "0")"#);
     }
 
     #[test]
