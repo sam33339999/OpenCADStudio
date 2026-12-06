@@ -149,7 +149,22 @@ impl Face {
                 word,
             };
         }
+        // FORK (see FORK.md): a TrueType font no text style can find draws
+        // with the TrueType fallback alone, not with the stroke fonts first.
+        if !is_builtin && !lff::is_shx_name(font_name) && lff::is_missing_truetype(font_name) {
+            return Face::Lff(lff::truetype_stand_in());
+        }
         Face::Lff(lff::get_font(font_name))
+    }
+
+    /// Whether this is the face of a TrueType font that is not available
+    /// (`lff::truetype_stand_in`).
+    pub fn is_truetype_stand_in(&self) -> bool {
+        match self {
+            Face::Lff(f) => std::ptr::eq(*f, lff::truetype_stand_in()),
+            Face::WithBig { primary, .. } => primary.is_truetype_stand_in(),
+            Face::Ttf { .. } | Face::Shx { .. } => false,
+        }
     }
 
     /// Attach the drawing's legacy code page to an on-disk SHX face. Apply
@@ -177,6 +192,16 @@ impl Face {
     /// provides). The TTF path mirrors this for its single-glyph lookups.
     pub fn glyph(&self, ch: char) -> Option<GlyphRef<'_>> {
         match self {
+            // A missing TrueType font stays TrueType throughout: the stroke
+            // font has some ideographs and not others, and a line drawn from
+            // both mixes thin strokes with filled letters.
+            // Only a character no fallback font has is left to the stroke font.
+            Face::Lff(f) if std::ptr::eq(*f, lff::truetype_stand_in()) => {
+                match ttf_glyph::fallback_glyph(ch) {
+                    Some(g) => Some(GlyphRef::Owned(g)),
+                    None => lff::get_font("unicode").glyph(ch).map(GlyphRef::Borrowed),
+                }
+            }
             Face::Lff(f) => match f.glyph(ch).or_else(|| lff::get_font("unicode").glyph(ch)) {
                 Some(g) => Some(GlyphRef::Borrowed(g)),
                 None => ttf_glyph::fallback_glyph(ch).map(GlyphRef::Owned),
@@ -333,6 +358,41 @@ impl Face {
 
 #[cfg(test)]
 mod tests {
+    /// A text style whose TrueType font is absent draws every character with
+    /// the TrueType fallback: taking the ideographs the stroke font happens
+    /// to have from it put thin strokes and filled letters in one line.
+    #[test]
+    fn a_missing_truetype_font_never_draws_with_the_stroke_fonts() {
+        let name = "No Such TrueType Family";
+        assert!(!Face::resolve(name).is_truetype_stand_in());
+        lff::note_missing_truetype(name);
+        let face = Face::resolve("no such truetype family");
+        assert!(face.is_truetype_stand_in());
+        // U+659C is in the bundled `unicode` stroke font, U+71C8 is not.
+        for ch in ['\u{659C}', '\u{71C8}', 'A'] {
+            assert!(face.own_glyph(ch).is_none(), "{ch}");
+            assert_eq!(face.spacing_after(ch), 0.0, "{ch}");
+            match (face.glyph(ch), ttf_glyph::fallback_glyph(ch)) {
+                // The fallback font draws it, though the stroke font could.
+                (Some(GlyphRef::Owned(drawn)), Some(fallback)) => {
+                    assert!(Arc::ptr_eq(&drawn, &fallback), "{ch}")
+                }
+                // No font on this machine has it: the stroke font is the last resort.
+                (drawn, None) => assert_eq!(
+                    drawn.is_some(),
+                    lff::get_font("unicode").glyph(ch).is_some(),
+                    "{ch}"
+                ),
+                _ => panic!("{ch} was not drawn with the fallback font"),
+            }
+        }
+        // A stroke style keeps the stroke font's ideographs.
+        assert!(matches!(
+            Face::resolve("no-such-font.shx").glyph('\u{659C}'),
+            Some(GlyphRef::Borrowed(_))
+        ));
+    }
+
     use super::*;
 
     #[test]

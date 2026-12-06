@@ -150,6 +150,33 @@ pub fn missing_shx_fonts(doc: &Document) -> Vec<String> {
     missing
 }
 
+/// The TrueType / OpenType fonts the document's text styles name that are not
+/// available, so their text draws with the fallback font: `(name, file)`,
+/// where `name` is the reference the style resolves by (its typeface, else
+/// its font file) and `file` the style's font file. De-duplicated by name,
+/// case-insensitively, and sorted.
+pub fn missing_truetype_fonts(doc: &Document) -> Vec<(String, String)> {
+    let mut missing: Vec<(String, String)> = Vec::new();
+    for style in doc.text_styles.iter() {
+        let resolved = crate::entities::text_support::resolve_text_style_record(style, doc);
+        if !crate::entities::text_support::names_truetype_font(style)
+            || !crate::text::font_face::Face::resolve(&resolved.font_name).is_truetype_stand_in()
+        {
+            continue;
+        }
+        let typeface = style.true_type_font.trim();
+        let file = style.font_file.trim();
+        let name = if typeface.is_empty() { file } else { typeface };
+        let name = name.rsplit(['/', '\\']).next().unwrap_or(name).to_string();
+        if !missing.iter().any(|(known, _)| known.eq_ignore_ascii_case(&name)) {
+            let file = file.rsplit(['/', '\\']).next().unwrap_or(file).to_string();
+            missing.push((name, file));
+        }
+    }
+    missing.sort_by_key(|(name, _)| name.to_lowercase());
+    missing
+}
+
 /// The `.shx` file a style's font field names: as stored when it has that
 /// extension, `<name>.shx` for a bare name (`GBCBIG`), `None` otherwise.
 pub fn style_shx_file(file: &str) -> Option<String> {

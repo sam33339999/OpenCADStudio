@@ -290,6 +290,21 @@ impl OpenCADStudio {
     }
 }
 
+impl OpenCADStudio {
+    /// The TrueType fonts the active drawing's text styles name that are not
+    /// available: `name` is what `font_register` takes as `file_name` to
+    /// supply one, `file` the style's font file.
+    fn missing_truetype_fonts(&self) -> Vec<Value> {
+        self.tabs
+            .get(self.active_tab)
+            .map(|tab| crate::io::font_repo::missing_truetype_fonts(&tab.scene.session.document))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, file)| json!({"name": name, "file": file}))
+            .collect()
+    }
+}
+
 fn open_bytes_request(req: &Value) -> Result<(String, Vec<u8>), Value> {
     use base64::Engine as _;
     let name = string(req, "name")?;
@@ -1199,6 +1214,7 @@ impl OpenCADStudio {
                     "ok": true,
                     "document_id": self.tabs.get(self.active_tab).map(|tab| tab.id),
                     "fonts": self.missing_shx_fonts(),
+                    "truetype": self.missing_truetype_fonts(),
                 }),
                 "keytips" => self
                     .ribbon
@@ -1451,6 +1467,7 @@ impl OpenCADStudio {
                         "format": "shx",
                         "kind": kind,
                         "missing": self.missing_shx_fonts(),
+                        "missing_truetype": self.missing_truetype_fonts(),
                     }));
                     return Ok(Task::none());
                 }
@@ -1467,6 +1484,8 @@ impl OpenCADStudio {
                     "file_name": name,
                     "family": family,
                     "faces": faces,
+                    "missing": self.missing_shx_fonts(),
+                    "missing_truetype": self.missing_truetype_fonts(),
                 }));
                 Task::none()
             }
@@ -6713,6 +6732,43 @@ mod tests {
             request(&mut app, json!({"op":"fonts_missing"}))["fonts"],
             json!(["control-big.shx"])
         );
+    }
+
+    #[test]
+    fn a_missing_truetype_font_is_listed_and_registering_it_clears_the_entry() {
+        use base64::Engine as _;
+        let mut app = OpenCADStudio::new_for_test();
+        request(&mut app, json!({"op":"new"}));
+        {
+            let doc = &mut app.tabs[app.active_tab].scene.session.document;
+            let style = doc.text_styles.get_mut("Standard").expect("Standard style");
+            style.true_type_font = "Control Absent Typeface".to_string();
+            style.font_file = "ctl-absent.ttf".to_string();
+            style.big_font_file.clear();
+        }
+        // Other styles of the new drawing may name fonts this machine lacks.
+        let lists = |reply: &Value| {
+            reply.as_array().is_some_and(|fonts| {
+                fonts.contains(&json!({"name":"Control Absent Typeface","file":"ctl-absent.ttf"}))
+            })
+        };
+        let listed = request(&mut app, json!({"op":"fonts_missing"}));
+        assert!(lists(&listed["truetype"]), "{listed}");
+        assert_eq!(listed["fonts"], json!([]), "{listed}");
+
+        // The host answers with any font under the listed name.
+        let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/web/fonts/greek.ttf"))
+            .expect("bundled web font");
+        let reply = request(
+            &mut app,
+            json!({
+                "op":"font_register",
+                "file_name":"Control Absent Typeface",
+                "data_base64": base64::engine::general_purpose::STANDARD.encode(&bytes),
+            }),
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert!(!lists(&reply["result"]["missing_truetype"]), "{reply}");
     }
 
     #[test]

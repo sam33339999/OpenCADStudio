@@ -27,6 +27,16 @@ fn resolve_font_reference_at(reference: &str, document: &Document) -> Option<Str
     crate::text::sysfont::family_for_reference_at(reference, base)
 }
 
+/// Whether `style` names a TrueType / OpenType font: a typeface in its
+/// extended data, or a font file with such an extension.
+pub fn names_truetype_font(style: &document::tables::TextStyle) -> bool {
+    if !style.true_type_font.trim().is_empty() {
+        return true;
+    }
+    let file = style.font_file.trim().to_ascii_lowercase();
+    [".ttf", ".ttc", ".otf"].iter().any(|ext| file.ends_with(ext))
+}
+
 /// `font_name` naming its own bold / italic face when it is a TrueType
 /// family that has one (see `sysfont::styled_family`); `None` for a stroke
 /// font, a big-font pairing, or a family without such a face — bold stroke
@@ -157,6 +167,11 @@ fn resolve_style(
     if !lff::is_builtin(&font_name) && !lff::is_shx_name(&font_name) {
         if let Some(canonical) = crate::text::sysfont::canonical_family_name(&font_name) {
             font_name = canonical;
+        } else if style.is_some_and(names_truetype_font) {
+            // FORK (see FORK.md): upstream draws a missing TrueType
+            // font with the stroke fonts first, which mixes stroke and filled
+            // letters in one line of CJK text. The name stays as it is.
+            lff::note_missing_truetype(&font_name);
         }
     }
 

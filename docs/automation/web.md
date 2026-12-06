@@ -111,6 +111,24 @@ fonts the active drawing still lacks. The file is matched by name alone: the hos
 which file answers to a name, and a file registered again under the same name replaces
 the earlier one. A font left unregistered keeps drawing with its substitute.
 
+### Missing TrueType fonts
+
+`fonts_missing` also lists, in `truetype`, the TrueType fonts the styles name that are not
+available, such as a Windows font the browser cannot reach:
+
+```json
+{"ok":true,"document_id":3,"fonts":["hztxt.shx"],"truetype":[{"name":"微软雅黑","file":"msyh.ttc"}]}
+```
+
+`name` is the reference the style resolves by (its typeface, else its font file) and
+`file` the style's font file. Supply one with `font_register`, using `name` as the
+`file_name`; a font whose own family name is `name` is found whatever `file_name` it was
+registered under. Every `font_register` reply carries `missing` and `missing_truetype`,
+what the active drawing still lacks.
+
+Text in a missing TrueType font is drawn with the bundled Noto fonts throughout. The
+style keeps its font: a saved drawing names the same font as before.
+
 ## Receiving saved files in the host page
 
 A page that embeds the app can take every saved or exported file itself instead of a

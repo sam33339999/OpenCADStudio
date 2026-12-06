@@ -564,6 +564,53 @@ pub fn is_embedded_font(name: &str) -> bool {
     FONTS_SRC.iter().any(|(s, _)| *s == stem)
 }
 
+/// The face of a text style whose TrueType font is not available (see
+/// [`note_missing_truetype`]): a stroke font with no glyph of its own, so
+/// every character comes from the TrueType fallback and a line of text is not
+/// a mix of stroke and filled letters. The spacing is a sans face's.
+pub fn truetype_stand_in() -> &'static Font {
+    static FONT: OnceLock<Font> = OnceLock::new();
+    FONT.get_or_init(|| Font {
+        name: String::from("TrueType stand-in"),
+        letter_spacing: 0.0,
+        word_spacing: 3.3,
+        line_spacing: 1.0,
+        glyphs: HashMap::default(),
+        shapes: HashMap::default(),
+    })
+}
+
+fn missing_truetype() -> &'static std::sync::RwLock<std::collections::HashSet<String>> {
+    static NAMES: OnceLock<std::sync::RwLock<std::collections::HashSet<String>>> = OnceLock::new();
+    NAMES.get_or_init(Default::default)
+}
+
+/// Remember that the font name `name` is a TrueType font some text style
+/// asks for. While no such font is available, `Face::resolve` answers that
+/// name with [`truetype_stand_in`] instead of a stroke font. The name itself
+/// is left as it is: editors write it back into the drawing.
+pub fn note_missing_truetype(name: &str) {
+    let key = name.trim().to_uppercase();
+    let known = missing_truetype()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&key);
+    if !known {
+        missing_truetype()
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key);
+    }
+}
+
+/// Whether `name` was given to [`note_missing_truetype`].
+pub fn is_missing_truetype(name: &str) -> bool {
+    missing_truetype()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&name.trim().to_uppercase())
+}
+
 pub fn get_font(name: &str) -> &'static Font {
     let map = fonts_map();
     let key = name.trim().to_ascii_uppercase();
