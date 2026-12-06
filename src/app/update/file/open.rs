@@ -1066,6 +1066,23 @@ impl OpenCADStudio {
                     self.active_modal = Some(crate::app::ModalKind::MissingFonts);
                 }
             }
+            // FORK (see FORK.md): the web build cannot fetch fonts, so it names
+            // the ones the drawing lacks on the command line. A host page
+            // reads the same list with the `fonts_missing` control request.
+            #[cfg(target_arch = "wasm32")]
+            {
+                let document = &self.tabs[i].scene.session.document;
+                let mut missing = crate::io::font_repo::missing_shx_fonts(document);
+                missing.extend(
+                    crate::io::font_repo::missing_truetype_fonts(document)
+                        .into_iter()
+                        .map(|(name, _)| name),
+                );
+                if !missing.is_empty() {
+                    let list = format!("{}: {}", crate::t!("Missing fonts"), missing.join(", "));
+                    self.command_line.push_warning(&list);
+                }
+            }
             self.drain_pending_open()
         };
         let startup_script_task = if !self.pending.pending_startup_script_lines.is_empty() {

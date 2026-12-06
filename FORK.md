@@ -33,7 +33,25 @@
 - **測試**：`a_missing_truetype_font_never_draws_with_the_stroke_fonts`（`font_face.rs`）。
 - **合併上游後要檢查**：上面三個檔案若有衝突，或這個測試失敗，代表這項修改被動到了。上游註解提到的 `#3643`（筆劃字體缺字時優先用筆劃字體補）是針對 SHX 型式，這個分支沒有改那部分。
 
-### 2. 網頁版內附的中文、日文、韓文字體：補上讀得到的字元對照表
+### 2. 筆劃字體缺中日韓文字時，先用備援字體，不先用內建的 `unicode` 筆劃字體
+
+最常見的情況：型式用 SHX 主字體（`txt.shx`、`simplex.shx`）加中文大字體（`chineset.shx`、`hztxt.shx`），而大字體不在。
+
+| | 上游 | 這個分支 |
+|---|---|---|
+| 筆劃字體沒有的中日韓文字 | 先查內建的 `unicode` 筆劃字體，它沒有的才用備援 TrueType 字體 | 先用備援 TrueType 字體，它也沒有的才用 `unicode` 筆劃字體 |
+| 畫面結果 | 一行中文裡細線字和粗體字混雜（例如「雙插」粗、「落地」細） | 整行中文粗細一致，是實心字，不是原圖的單線字 |
+| 英數字、符號等非全形字 | 筆劃字體 | **不變** |
+| 大字體有找到 | 用大字體 | **不變** |
+| 型式本身就指定 `unicode` 筆劃字體 | 用它自己的字 | **不變** |
+
+- **範圍**：網頁版和桌面版都生效；只影響顯示。「全形字」的範圍是 `ttf_glyph::is_full_width`（漢字、假名、注音、韓文、全形符號）。
+- **副作用**：替代的中文字是實心黑體，字寬和原本的大字體不同；要還原原字形得把真的大字體用 `font_register` 送進去。
+- **和上游的關係**：上游 `#3643` 讓筆劃字體缺的字優先用 `unicode` 筆劃字體補，以維持單線外觀。這個分支只對全形字反過來，因為 `unicode` 筆劃字體只收了一部分漢字。
+- **程式位置**：`crates/ocs_model/src/text/font_face.rs` 的 `Face::glyph`，標了 `FORK` 的 `Face::Lff` 分支。
+- **測試**：`a_stroke_font_takes_missing_ideographs_from_the_fallback_font`（同檔）。
+
+### 3. 網頁版內附的中文、日文、韓文字體：補上讀得到的字元對照表
 
 | | 上游 | 這個分支 |
 |---|---|---|
@@ -50,7 +68,7 @@
 
 ## 二、新增（上游行為不變）
 
-### 3. 網頁版：回報缺少的字體，並由父頁面補上
+### 4. 網頁版：回報缺少的字體，並由父頁面補上
 
 上游的桌面版會跳出「缺少字體」視窗並下載；網頁版沒有檢查、沒有提示、也不能下載。這個分支讓嵌入它的頁面自己處理：
 
@@ -62,18 +80,22 @@
 - 對上游唯一的接觸點：`find_shape_file` 會先查記憶體裡登錄的字體。沒有登錄任何字體時結果和上游相同。
 - 這兩個操作沒有加進 MCP 轉接層（`crates/ocs_mcp`），只走網頁控制通道和 REST。
 
-### 4. 網頁嵌入：跨來源的父頁面
+### 5. 網頁版：開圖時在指令列列出缺的字體
+
+上游只有桌面版會提示缺字體。這個分支的網頁版在開圖後於指令列顯示一行警告，例如「遺失字型: chineset.shx, 微软雅黑」，內容和 `fonts_missing` 相同。程式位置：`src/app/update/file/open.rs`（標了 `FORK` 的 `wasm32` 區塊）。
+
+### 6. 網頁嵌入：跨來源的父頁面
 
 - 部署端在 `index.html` 用 `<meta name="ocs-embed-origins">` 列出允許嵌入的來源。
 - 新訊息 `ocs:control` / `ocs:control-reply`：父頁面透過 `postMessage` 送控制操作。
 - 用法：`docs/automation/web.md`、`docs/automation/embed-deploy.md`。
 - 程式位置：`crates/ocs_io/src/io/host_bridge.rs`、`src/app/control/mod.rs`（`HOST_TICKET`、`web_request`）。
 
-### 5. 網頁版：時鐘改用 `web-time`
+### 7. 網頁版：時鐘改用 `web-time`
 
 `std::time::Instant::now` 和 `SystemTime::now` 在 wasm 上會 panic，改用 `web_time`（原生版等同 `std::time`）。上游之後新增的時鐘呼叫若出現在網頁版會執行到的路徑，要再檢查一次。
 
-### 6. CI：建置網頁包
+### 8. CI：建置網頁包
 
 `.github/workflows/fork-web-zip.yml`：推 `dev` 時建置（暖快取），推 `v<上游版號>-dev.<n>` 標籤時把 `OpenCADStudio-<tag>-web.zip` 掛到 prerelease。
 
@@ -81,7 +103,7 @@
 
 ## 合併上游後的檢查清單
 
-1. 第一節列的檔案有沒有衝突；`a_missing_truetype_font_never_draws_with_the_stroke_fonts` 和 `the_web_cjk_fonts_have_every_character_they_were_built_for` 是否通過。
+1. 第一節列的檔案有沒有衝突；`a_missing_truetype_font_never_draws_with_the_stroke_fonts`、`a_stroke_font_takes_missing_ideographs_from_the_fallback_font` 和 `the_web_cjk_fonts_have_every_character_they_were_built_for` 是否通過。
 2. 盤點上游對 MCP／控制操作和 `postMessage` 橋接的改動（破壞性、新增、無變化）。
 3. `cargo check --target wasm32-unknown-unknown -p OpenCADStudio -p ocs_web_worker`。
 4. 這個分支自己的測試：`cargo test -p ocs_model --lib`、`cargo test -p OpenCADStudio --lib font`。
@@ -91,10 +113,11 @@
 
 | 標籤 | 內容 |
 |---|---|
-| `v2026.48-dev.7` | 網頁版內附的中日韓字體補上字元對照表，不再缺字（第 2 項） |
+| `v2026.48-dev.8` | 筆劃字體缺中日韓文字時先用備援字體（第 2 項）；網頁版開圖時在指令列列出缺的字體（第 5 項） |
+| `v2026.48-dev.7` | 網頁版內附的中日韓字體補上字元對照表，不再缺字（第 3 項） |
 | `v2026.48-dev.6` | 缺 TrueType 字體時整行用備援字體畫（第 1 項）；`fonts_missing` 回報缺的 TrueType 字體 |
-| `v2026.48-dev.5` | `fonts_missing`、`font_register` 收 `.shx`（第 3 項） |
+| `v2026.48-dev.5` | `fonts_missing`、`font_register` 收 `.shx`（第 4 項） |
 | `v2026.48-dev.4` | 合併上游 main 到 `30b5f731e` |
 | `v2026.48-dev.3` | 合併上游 main 到 `3651c309c` |
-| `v2026.48-dev.2` | 跨來源嵌入與 `ocs:control`（第 4 項） |
-| `v2026.48-dev.1` | 網頁包 CI、`web-time`（第 5、6 項） |
+| `v2026.48-dev.2` | 跨來源嵌入與 `ocs:control`（第 6 項） |
+| `v2026.48-dev.1` | 網頁包 CI、`web-time`（第 7、8 項） |

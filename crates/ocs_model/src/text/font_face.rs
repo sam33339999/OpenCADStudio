@@ -202,6 +202,16 @@ impl Face {
                     None => lff::get_font("unicode").glyph(ch).map(GlyphRef::Borrowed),
                 }
             }
+            // FORK (see FORK.md): an ideograph the font lacks, as when a
+            // style's big font is missing, comes from the TrueType fallback
+            // before the `unicode` stroke font. That font has some ideographs
+            // and not others, so a line of CJK text mixed the two.
+            Face::Lff(f) if ttf_glyph::is_full_width(ch) && f.glyph(ch).is_none() => {
+                match ttf_glyph::fallback_glyph(ch) {
+                    Some(g) => Some(GlyphRef::Owned(g)),
+                    None => lff::get_font("unicode").glyph(ch).map(GlyphRef::Borrowed),
+                }
+            }
             Face::Lff(f) => match f.glyph(ch).or_else(|| lff::get_font("unicode").glyph(ch)) {
                 Some(g) => Some(GlyphRef::Borrowed(g)),
                 None => ttf_glyph::fallback_glyph(ch).map(GlyphRef::Owned),
@@ -386,9 +396,34 @@ mod tests {
                 _ => panic!("{ch} was not drawn with the fallback font"),
             }
         }
-        // A stroke style keeps the stroke font's ideographs.
+    }
+
+    /// A stroke style whose big font is missing draws its ideographs with the
+    /// TrueType fallback, whether or not the `unicode` stroke font has them;
+    /// its letters stay stroke letters.
+    #[test]
+    fn a_stroke_font_takes_missing_ideographs_from_the_fallback_font() {
+        let face = Face::resolve("no-such-font.shx");
+        assert!(matches!(face, Face::Lff(_)) && !face.is_truetype_stand_in());
+        assert!(matches!(face.glyph('A'), Some(GlyphRef::Borrowed(_))));
+        // U+659C is in the bundled `unicode` stroke font, U+71C8 is not.
+        for ch in ['\u{659C}', '\u{71C8}'] {
+            match (face.glyph(ch), ttf_glyph::fallback_glyph(ch)) {
+                (Some(GlyphRef::Owned(drawn)), Some(fallback)) => {
+                    assert!(Arc::ptr_eq(&drawn, &fallback), "{ch}")
+                }
+                // No font on this machine has it: the stroke font is the last resort.
+                (drawn, None) => assert_eq!(
+                    drawn.is_some(),
+                    lff::get_font("unicode").glyph(ch).is_some(),
+                    "{ch}"
+                ),
+                _ => panic!("{ch} was not drawn with the fallback font"),
+            }
+        }
+        // The `unicode` font itself keeps its own ideographs.
         assert!(matches!(
-            Face::resolve("no-such-font.shx").glyph('\u{659C}'),
+            Face::resolve("unicode").glyph('\u{659C}'),
             Some(GlyphRef::Borrowed(_))
         ));
     }
