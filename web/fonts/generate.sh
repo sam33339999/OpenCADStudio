@@ -18,9 +18,25 @@ collection() {
 import sys
 from fontTools.ttLib import TTCollection, TTFont
 
+from fontTools.ttLib.tables._c_m_a_p import CmapSubtable
+
 output, latin, script = sys.argv[1:]
+cjk = TTFont(script)
+# The subsetter leaves only format 4 character maps when every character is
+# in the BMP. A CJK map is longer than the 64 KiB a format 4 table can state
+# as its length, so a reader that trusts the length (ttf-parser) loses the
+# characters past it: about 2,500 ideographs per file. Format 12 has no such
+# limit.
+mapping = cjk.getBestCmap()
+tables = []
+for platform, encoding in ((0, 4), (3, 10)):
+    table = CmapSubtable.newSubtable(12)
+    table.platformID, table.platEncID, table.language = platform, encoding, 0
+    table.cmap = dict(mapping)
+    tables.append(table)
+cjk["cmap"].tables = tables
 fonts = TTCollection()
-fonts.fonts = [TTFont(latin), TTFont(script)]
+fonts.fonts = [TTFont(latin), cjk]
 fonts.save(output)
 PY
 }

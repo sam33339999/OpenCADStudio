@@ -1556,6 +1556,42 @@ pub fn clear_fallback_cache() {
 mod fallback_tests {
     use super::*;
 
+    /// The CJK fonts the web build draws with are read by `ttf-parser`, which
+    /// trusts a character map's stated length. A format 4 map of 20,000
+    /// ideographs is longer than that length can say, and the characters
+    /// past it (about 2,500 per file) had no glyph. `web/fonts/generate.sh`
+    /// writes format 12 maps instead.
+    #[test]
+    fn the_web_cjk_fonts_have_every_character_they_were_built_for() {
+        let han = 0x4E00u32..=0x9FA5;
+        let hangul = 0xAC00u32..=0xD7A3;
+        for (file, range) in [
+            ("chinese", han.clone()),
+            ("traditional_chinese", han.clone()),
+            ("japanese", han),
+            ("korean", hangul),
+        ] {
+            let path = format!("{}/../../web/fonts/{file}.ttf", env!("CARGO_MANIFEST_DIR"));
+            let bytes = std::fs::read(&path).expect("bundled web font");
+            let faces = ttf_parser::fonts_in_collection(&bytes).unwrap_or(1);
+            let missing: Vec<char> = range
+                .filter_map(char::from_u32)
+                .filter(|ch| {
+                    !(0..faces).any(|index| {
+                        ttf_parser::Face::parse(&bytes, index)
+                            .is_ok_and(|face| face.glyph_index(*ch).is_some())
+                    })
+                })
+                .collect();
+            assert!(
+                missing.is_empty(),
+                "{file}.ttf has no glyph for {} characters, such as {:?}",
+                missing.len(),
+                missing.iter().take(12).collect::<String>()
+            );
+        }
+    }
+
     #[test]
     fn codes_pack_into_runs() {
         assert_eq!(
