@@ -87,6 +87,30 @@ registered for the session and is never written into saved files. Bytes without 
 face fail with `font_invalid`; a missing `file_name` or empty or invalid base64 with
 `invalid_request`.
 
+### Stroke fonts (`.shx`)
+
+The desktop app lists the `.shx` fonts a drawing needs and offers to download them; the
+web build cannot download or store them, so the host page does both. Ask which are missing:
+
+```json
+{"op":"fonts_missing"}
+```
+
+The reply's `fonts` lists the `.shx` files the active drawing's text styles name (primary
+and big fonts) that are neither built in nor registered, as bare file names, with the
+`document_id` they belong to. It is a read, so it needs no `request_id`. Hand each file
+the host has over with the same `font_register`:
+
+```json
+{"op":"font_register","file_name":"hztxt.shx","data_base64":"…"}
+```
+
+A `file_name` ending in `.shx` is read as an AutoCAD shape file. The reply carries
+`format: "shx"`, the file's `kind` (`shapes`, `unifont` or `bigfont`) and `missing`, the
+fonts the active drawing still lacks. The file is matched by name alone: the host decides
+which file answers to a name, and a file registered again under the same name replaces
+the earlier one. A font left unregistered keeps drawing with its substitute.
+
 ## Receiving saved files in the host page
 
 A page that embeds the app can take every saved or exported file itself instead of a

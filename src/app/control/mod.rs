@@ -279,6 +279,17 @@ fn background_mutation(op: &str) -> bool {
     )
 }
 
+impl OpenCADStudio {
+    /// The `.shx` fonts the active drawing's text styles name that are neither
+    /// built in nor supplied, by file name (the `fonts_missing` read).
+    fn missing_shx_fonts(&self) -> Vec<String> {
+        self.tabs
+            .get(self.active_tab)
+            .map(|tab| crate::io::font_repo::missing_shx_fonts(&tab.scene.session.document))
+            .unwrap_or_default()
+    }
+}
+
 fn open_bytes_request(req: &Value) -> Result<(String, Vec<u8>), Value> {
     use base64::Engine as _;
     let name = string(req, "name")?;
@@ -809,6 +820,7 @@ impl OpenCADStudio {
                 | "cad_extract_block_instances"
                 | "keytips"
                 | "design_center"
+                | "fonts_missing"
                 | "plugins"
                 | "plugin_panels"
         );
@@ -1183,6 +1195,11 @@ impl OpenCADStudio {
                 }
                 "grips" => self.control_grips(),
                 "design_center" => self.control_design_center(),
+                "fonts_missing" => json!({
+                    "ok": true,
+                    "document_id": self.tabs.get(self.active_tab).map(|tab| tab.id),
+                    "fonts": self.missing_shx_fonts(),
+                }),
                 "keytips" => self
                     .ribbon
                     .keytips_json(req["detail"].as_str() == Some("full")),
@@ -1419,6 +1436,24 @@ impl OpenCADStudio {
             )?)))),
             "font_register" => {
                 let (name, bytes) = font_register_request(req)?;
+                // A stroke font (`.shx`) is kept in memory under its file
+                // name; the styles that name it find it there.
+                if name.to_ascii_lowercase().ends_with(".shx") {
+                    let kind = crate::scene::text::shx::register_file(&name, &bytes)
+                        .ok_or_else(|| failure("font_invalid", "data_base64 holds no SHX file"))?;
+                    crate::io::font_repo::forget_font_lookups();
+                    crate::scene::text::ttf_glyph::clear_fallback_cache();
+                    for tab in self.tabs.iter_mut() {
+                        tab.scene.invalidate_text_geometry_dependencies();
+                    }
+                    self.set_control_result(json!({
+                        "file_name": name,
+                        "format": "shx",
+                        "kind": kind,
+                        "missing": self.missing_shx_fonts(),
+                    }));
+                    return Ok(Task::none());
+                }
                 let (family, faces) =
                     crate::scene::text::sysfont::register_font_file(&name, &bytes)
                         .ok_or_else(|| failure("font_invalid", "data_base64 holds no font face"))?;
@@ -6621,6 +6656,63 @@ mod tests {
             json!({"op":"font_register","file_name":"x.ttf","data_base64":"AAEC"}),
         );
         assert_eq!(refused["code"], "font_invalid", "{refused}");
+    }
+
+    /// A minimal `unifont 1.0` file: the font header and one stroke for `A`.
+    fn tiny_shx() -> Vec<u8> {
+        let mut b = b"AutoCAD-86 unifont 1.0\r\n\x1a".to_vec();
+        b.extend_from_slice(&2u32.to_le_bytes());
+        let head: &[u8] = b"UNI\x00\x06\x02\x02\x00\x00\x00";
+        b.extend_from_slice(&(head.len() as u16).to_le_bytes());
+        b.extend_from_slice(head);
+        b.extend_from_slice(&0x41u16.to_le_bytes());
+        b.extend_from_slice(&3u16.to_le_bytes());
+        b.extend_from_slice(&[0x00, 0x60, 0x00]);
+        b
+    }
+
+    #[test]
+    fn missing_shx_fonts_are_listed_until_the_host_registers_them() {
+        use base64::Engine as _;
+        let mut app = OpenCADStudio::new_for_test();
+        request(&mut app, json!({"op":"new"}));
+        {
+            let doc = &mut app.tabs[app.active_tab].scene.session.document;
+            let style = doc.text_styles.get_mut("Standard").expect("Standard style");
+            style.true_type_font.clear();
+            style.font_file = "C:\\Fonts\\Control-Host.SHX".to_string();
+            style.big_font_file = "control-big.shx".to_string();
+        }
+        let listed = request(&mut app, json!({"op":"fonts_missing"}));
+        assert_eq!(listed["ok"], true, "{listed}");
+        assert_eq!(
+            listed["fonts"],
+            json!(["control-big.shx", "Control-Host.SHX"]),
+            "{listed}"
+        );
+
+        let refused = request(
+            &mut app,
+            json!({"op":"font_register","file_name":"control-host.shx","data_base64":"AAEC"}),
+        );
+        assert_eq!(refused["code"], "font_invalid", "{refused}");
+
+        let reply = request(
+            &mut app,
+            json!({
+                "op":"font_register",
+                "file_name":"control-host.shx",
+                "data_base64": base64::engine::general_purpose::STANDARD.encode(tiny_shx()),
+            }),
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["result"]["format"], "shx", "{reply}");
+        assert_eq!(reply["result"]["kind"], "unifont", "{reply}");
+        assert_eq!(reply["result"]["missing"], json!(["control-big.shx"]), "{reply}");
+        assert_eq!(
+            request(&mut app, json!({"op":"fonts_missing"}))["fonts"],
+            json!(["control-big.shx"])
+        );
     }
 
     #[test]

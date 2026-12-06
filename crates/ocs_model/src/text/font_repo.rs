@@ -267,6 +267,17 @@ pub fn font_file_path(name: &str, base: Option<&Path>) -> Option<String> {
     found
 }
 
+/// A font file was registered in memory (`shx::register_file`): lookups that
+/// remembered it as missing are stale.
+pub fn forget_font_lookups() {
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::text::shx::forget_missing_files();
+    font_paths()
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn forget_font_paths() {
     #[cfg(test)]

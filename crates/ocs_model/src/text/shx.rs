@@ -82,10 +82,75 @@ fn shape_cache() -> &'static Mutex<HashMap<(String, u16), Option<(ShapePolylines
     C.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Path prefix of an `.shx` file a host supplied in memory (the
+/// `font_register` control op) instead of on disk. The web build has no font
+/// folder, so this is the only place such a file can come from there.
+pub const REGISTERED_PREFIX: &str = "host-font:";
+
+fn registered_files() -> &'static Mutex<HashMap<String, Arc<ShxFile>>> {
+    static C: OnceLock<Mutex<HashMap<String, Arc<ShxFile>>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn registered_key(file_name: &str) -> Option<String> {
+    let name = file_name.rsplit(['/', '\\']).next()?.trim().to_ascii_lowercase();
+    (name.len() > ".shx".len() && name.ends_with(".shx")).then_some(name)
+}
+
+/// Keep the `.shx` file `bytes` in memory under `file_name` (matched without
+/// a directory and case-insensitively), replacing an earlier one of that
+/// name. Returns the container kind (`shapes`, `unifont` or `bigfont`), or
+/// `None` when the name is not an `.shx` file name or the bytes are not one.
+pub fn register_file(file_name: &str, bytes: &[u8]) -> Option<&'static str> {
+    let key = registered_key(file_name)?;
+    let file = parse_bytes(bytes)?;
+    let kind = match file.kind {
+        ShxKind::Shapes => "shapes",
+        ShxKind::Unifont => "unifont",
+        ShxKind::Bigfont => "bigfont",
+    };
+    let path = format!("{REGISTERED_PREFIX}{key}");
+    registered_files()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, Arc::new(file));
+    // Shapes and glyphs built from a file this one replaces.
+    if let Ok(mut shapes) = shape_cache().lock() {
+        shapes.retain(|(of, _), _| *of != path);
+    }
+    if let Ok(mut glyphs) = glyph_cache().lock() {
+        glyphs.retain(|(of, _), _| *of != path);
+    }
+    Some(kind)
+}
+
+/// The path a registered `.shx` file named `file_name` is loaded by, when a
+/// host supplied one (see [`register_file`]).
+pub fn registered_path(file_name: &str) -> Option<String> {
+    let key = registered_key(file_name)?;
+    registered_files()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&key)
+        .then(|| format!("{REGISTERED_PREFIX}{key}"))
+}
+
+fn registered_file(path: &str) -> Option<Arc<ShxFile>> {
+    let key = path.strip_prefix(REGISTERED_PREFIX)?;
+    registered_files()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key)
+        .cloned()
+}
+
 /// Whether `path` is a file on disk. A file that was already read is known
 /// without asking: every text resolves its font's face, and the question
 /// costs far more than drawing the text, on every thread at once.
 pub fn file_on_disk(path: &str) -> bool {
+    if path.starts_with(REGISTERED_PREFIX) {
+        return registered_file(path).is_some();
+    }
     if file_cache()
         .lock()
         .is_ok_and(|files| files.get(path).is_some_and(Option::is_some))
@@ -146,6 +211,9 @@ thread_local! {
 }
 
 pub fn load_file(path: &str) -> Option<Arc<ShxFile>> {
+    if path.starts_with(REGISTERED_PREFIX) {
+        return registered_file(path);
+    }
     if let Ok(c) = file_cache().lock() {
         if let Some(hit) = c.get(path) {
             return hit.clone();
@@ -161,7 +229,10 @@ pub fn load_file(path: &str) -> Option<Arc<ShxFile>> {
 fn parse_file(path: &str) -> Option<ShxFile> {
     #[cfg(any(test, feature = "test-hooks"))]
     FILE_READS.with(|count| count.set(count.get() + 1));
-    let bytes = std::fs::read(path).ok()?;
+    parse_bytes(&std::fs::read(path).ok()?)
+}
+
+fn parse_bytes(bytes: &[u8]) -> Option<ShxFile> {
     // Header line: `AutoCAD-86 <kind> 1.x` + CR LF SUB.
     let head_end = bytes.iter().position(|&b| b == 0x1A)?;
     let header = String::from_utf8_lossy(&bytes[..head_end]);
@@ -1011,6 +1082,46 @@ pub mod tests {
             b.extend_from_slice(&glyph);
         }
         b
+    }
+
+    /// A host hands a font over as bytes (the web build has no font folder):
+    /// styles naming that file then draw with it, whatever the directory or
+    /// letter case of the reference.
+    #[test]
+    fn a_registered_font_is_found_by_name_and_draws() {
+        use crate::text::font_face::Face;
+        use crate::text::font_repo::{forget_font_lookups, shx_file_missing};
+        assert!(shx_file_missing("Host-Supplied.shx", None));
+        assert_eq!(register_file("notes.txt", &synthetic_unifont()), None);
+        assert_eq!(register_file("Host-Supplied.shx", b"not a font"), None);
+        assert!(shx_file_missing("Host-Supplied.shx", None));
+
+        assert_eq!(
+            register_file("Host-Supplied.shx", &synthetic_unifont()),
+            Some("unifont")
+        );
+        forget_font_lookups();
+        assert!(!shx_file_missing("C:\\Fonts\\HOST-SUPPLIED.SHX", None));
+        let path = crate::text::font_repo::font_file_path("host-supplied.shx", None)
+            .expect("the registered file resolves");
+        assert!(path.starts_with(REGISTERED_PREFIX), "{path}");
+        assert!(matches!(Face::resolve(&path), Face::Shx { .. }));
+        assert!(font_glyph(&path, 0x41).is_some());
+        assert!(font_glyph(&path, 0x42).is_none());
+
+        // The same name again replaces the file and what was built from it.
+        assert_eq!(
+            register_file("host-supplied.shx", &synthetic_unifont_with(0, &[0x42])),
+            Some("unifont")
+        );
+        assert!(font_glyph(&path, 0x42).is_some());
+        assert!(font_glyph(&path, 0x41).is_none());
+
+        assert_eq!(
+            register_file("Host-Big.shx", &synthetic_bigfont()),
+            Some("bigfont")
+        );
+        assert!(is_bigfont(&registered_path("host-big.shx").unwrap()));
     }
 
     /// Every text drawn with an `.shx` font resolves its face, more than
