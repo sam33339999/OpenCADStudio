@@ -78,8 +78,12 @@ impl OpenCADStudio {
             // Minimized, the window reports a size no real one has (0 x 0,
             // or 160 x 28 for the frameless window on Windows); fitting the
             // floating ribbon panels into it moved them all to the top-left.
+            // A phone screen or a browser tab is that narrow for real.
             WindowMsg::Resized(w, h)
-                if w < crate::app::MAIN_WINDOW_MIN.0 || h < crate::app::MAIN_WINDOW_MIN.1 =>
+                if (w < crate::app::MAIN_WINDOW_MIN.0 || h < crate::app::MAIN_WINDOW_MIN.1)
+                    && !cfg!(any(target_arch = "wasm32", target_os = "android"))
+                    || w < 1.0
+                    || h < 1.0 =>
             {
                 Task::none()
             }
@@ -87,6 +91,7 @@ impl OpenCADStudio {
                 self.vp_size = ((w - 440.0).max(200.0), h);
                 self.win_size = (w, h);
                 self.ribbon.set_window_size((w, h));
+                crate::ui::set_window_width(w);
                 // A resize may have maximized or restored the window (a
                 // double click, a snap, the system menu): the title bar's
                 // maximize button follows.
@@ -645,7 +650,15 @@ impl OpenCADStudio {
             // user-generated message. Desktop only.
             #[cfg(not(target_arch = "wasm32"))]
             PlatformMsg::DrainPluginRequests => {
-                for tab in 0..self.tabs.len() {
+                // The active tab first: a request without a tab id is served
+                // by the first session, and it means the drawing in front
+                // (the one `DrawingOpen` just moved to, #4106).
+                let active = self.active_tab.min(self.tabs.len().saturating_sub(1));
+                let order = std::iter::once(active)
+                    .chain((0..self.tabs.len()).filter(|&tab| tab != active))
+                    .take(self.tabs.len())
+                    .collect::<Vec<_>>();
+                for tab in order {
                     let mut host = crate::app::plugin_host::HostSession::new(self, tab);
                     crate::plugin::external::with_manager(|mgr| {
                         mgr.drain_requests(&mut host, &mut |_| {});
@@ -1387,7 +1400,8 @@ impl OpenCADStudio {
             }
             // No token / offline: still show any hand-maintained supporters
             // (Start page shows a "Support on Patreon" prompt when empty).
-            StartPageMsg::PatronsFetched(Err(_)) => {
+            StartPageMsg::PatronsFetched(Err(error)) => {
+                log::warn!("Start page supporters: {error}");
                 self.start_feeds.patrons = crate::patreon::merge_manual(Vec::new());
                 Task::none()
             }
@@ -1397,7 +1411,8 @@ impl OpenCADStudio {
                 Task::none()
             }
             // Offline / markup change: keep whatever the on-disk cache seeded.
-            StartPageMsg::VideosFetched(Err(_)) => {
+            StartPageMsg::VideosFetched(Err(error)) => {
+                log::warn!("Start page videos: {error}");
                 self.start_feeds.videos_loading = false;
                 Task::none()
             }
@@ -1407,7 +1422,8 @@ impl OpenCADStudio {
                 Task::none()
             }
             // Offline: keep the native cache (web leaves the panel empty).
-            StartPageMsg::DiscussionsFetched(Err(_)) => {
+            StartPageMsg::DiscussionsFetched(Err(error)) => {
+                log::warn!("Start page discussions: {error}");
                 self.start_feeds.discussions_loading = false;
                 Task::none()
             }

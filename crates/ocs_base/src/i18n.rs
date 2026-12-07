@@ -276,7 +276,7 @@ fn language_to_index(language: Language) -> u8 {
         .unwrap_or(0) as u8
 }
 
-fn active_language() -> Language {
+pub fn active_language() -> Language {
     let idx = ACTIVE_LANGUAGE.load(Ordering::Acquire) as usize;
     Language::ALL.get(idx).copied().unwrap_or(Language::System)
 }

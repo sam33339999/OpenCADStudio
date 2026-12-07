@@ -163,6 +163,7 @@ impl OpenCADStudio {
             Some(K::Plot) => crate::tr!("modal", "plot"),
             Some(K::PlotPreview) => crate::t!("Plot Preview").into_owned(),
             Some(K::PrintAll) => t!("Print All").into_owned(),
+            Some(K::MultiPlot) => t!("MultiPlot — Model Space").into_owned(),
             Some(K::LayoutManager) => crate::tr!("modal", "layout-manager"),
             Some(K::ScaleManager) => crate::tr!("modal", "scale-manager"),
             Some(K::StyleImport) => t!("Import Styles").into_owned(),
@@ -1179,6 +1180,9 @@ impl OpenCADStudio {
                     flow,
                 )
             }),
+            super::super::ModalKind::MultiPlot => sized_flow(ex, 680, 560, |flow| {
+                crate::ui::window::multiplot::view_window(&self.multiplot, flow)
+            }),
             super::super::ModalKind::LayoutManager => {
                 let i = self.active_tab;
                 let layouts = self.tabs[i].scene.layout_names();
@@ -1942,7 +1946,10 @@ impl OpenCADStudio {
                         crate::io::format_for_version(version, is_dxf)
                     })
                     .unwrap_or_else(|| "DWG".to_string());
-                automatic_flow(ex, |flow| {
+                // A set width: the message wraps at the same width when it
+                // is measured and when it is drawn, so the buttons below it
+                // are inside the window it opens (#4309).
+                sized_flow_min(ex, 560.0, 400, |flow| {
                     aec_drop_dialog_window(
                         self.save_warnings.aec_drop_count,
                         &self.save_dialog.save_dialog_format,
